@@ -3,6 +3,8 @@ import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut as firebaseSignOut,
   onAuthStateChanged,
   updateProfile as updateFirebaseProfile,
@@ -22,8 +24,14 @@ function readableError(error, fallback) {
     "auth/invalid-credential": "The email or password is incorrect.",
     "auth/user-not-found": "No account was found with this email.",
     "auth/wrong-password": "The email or password is incorrect.",
+    "auth/popup-blocked":
+      "Popup was blocked by the browser. Redirecting to Google Sign-In...",
     "auth/popup-closed-by-user":
       "The Google sign-in window was closed before completion.",
+    "auth/cancelled-popup-request":
+      "Google sign-in was cancelled. Please try again.",
+    "auth/network-request-failed":
+      "Network error reaching Firebase. Disable blocking extensions on localhost or try Edge/Incognito.",
   };
   return (
     messages[code] ||
@@ -35,15 +43,22 @@ function readableError(error, fallback) {
 }
 
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(null);
+  const [user, setUser] = useState(() => {
+    try {
+      const cached = localStorage.getItem("ql_user");
+      return cached ? JSON.parse(cached) : null;
+    } catch {
+      return null;
+    }
+  });
   const [activeRole, setActiveRole] = useState(
     () => localStorage.getItem("ql_active_role") || "customer",
   );
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  // Prevent concurrent/duplicate sync calls for the same Firebase login
   const syncInFlightRef = useRef(null);
+  const googleInFlightRef = useRef(null);
   const registeringRef = useRef(false);
 
   const syncFirebaseUser = async (firebaseUser, extra = {}) => {
@@ -52,13 +67,38 @@ export function AuthProvider({ children }) {
     }
 
     const task = (async () => {
-      const idToken = await firebaseUser.getIdToken(true);
+      const idToken = await firebaseUser.getIdToken();
       const { data } = await api.post("/api/v1/auth/firebase/", {
         id_token: idToken,
       });
       const profile = data.user || data.profile || data;
+
+      let organizations = Array.isArray(profile.organizations)
+        ? profile.organizations
+        : [];
+
+      if (organizations.length === 0) {
+        try {
+          const orgRes = await api.get("/api/v1/manage/organizations/");
+          const list = Array.isArray(orgRes.data)
+            ? orgRes.data
+            : orgRes.data?.results || [];
+          if (list.length > 0) {
+            organizations = list;
+          }
+        } catch {
+          // User does not manage any organizations yet
+        }
+      }
+
+      const resolvedRole =
+        profile.is_superuser || profile.is_staff || profile.role === "admin"
+          ? "admin"
+          : profile.role || "customer";
+
       const merged = {
         ...profile,
+        organizations,
         email: profile.email || firebaseUser.email,
         full_name:
           profile.full_name ||
@@ -71,14 +111,34 @@ export function AuthProvider({ children }) {
           firebaseUser.photoURL ||
           "",
         firebase_uid: firebaseUser.uid,
-        role: profile.role || "customer",
+        role: resolvedRole,
       };
 
-      const savedRole = localStorage.getItem("ql_active_role") || "customer";
+      const prevCached = (() => {
+        try {
+          return JSON.parse(localStorage.getItem("ql_user") || "null");
+        } catch {
+          return null;
+        }
+      })();
+      const isDifferentUser =
+        prevCached?.email &&
+        prevCached.email.toLowerCase() !== (merged.email || "").toLowerCase();
+
+      const storedRole = localStorage.getItem("ql_active_role");
+      const nextRole =
+        extra.freshLogin || isDifferentUser || !storedRole
+          ? resolvedRole === "admin"
+            ? "admin"
+            : resolvedRole === "worker"
+              ? "worker"
+              : "customer"
+          : storedRole;
+
       localStorage.setItem("ql_user", JSON.stringify(merged));
-      localStorage.setItem("ql_active_role", savedRole);
+      localStorage.setItem("ql_active_role", nextRole);
       setUser(merged);
-      setActiveRole(savedRole);
+      setActiveRole(nextRole);
       setError(null);
       return merged;
     })();
@@ -93,26 +153,31 @@ export function AuthProvider({ children }) {
 
   useEffect(() => {
     if (!auth) {
-      const saved = localStorage.getItem("ql_user");
-      if (saved) {
-        try {
-          setUser(JSON.parse(saved));
-        } catch {
-          localStorage.removeItem("ql_user");
-        }
-      }
       setLoading(false);
       return undefined;
     }
 
+    getRedirectResult(auth)
+      .then((result) => {
+        if (result?.user) {
+          return syncFirebaseUser(result.user, { freshLogin: true });
+        }
+        return null;
+      })
+      .catch((err) => {
+        if (err?.code) {
+          setError(readableError(err, "Google sign-in failed."));
+        }
+      });
+
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (!firebaseUser) {
+        localStorage.removeItem("ql_user");
         setUser(null);
         setLoading(false);
         return;
       }
 
-      // Let registerWithEmail finish setting displayName before syncing
       if (registeringRef.current) {
         return;
       }
@@ -121,17 +186,6 @@ export function AuthProvider({ children }) {
         await syncFirebaseUser(firebaseUser);
       } catch (syncError) {
         console.error("QueueLess profile sync failed:", syncError);
-        // Only fall back to cached profile if the user was already synced earlier
-        const cached = localStorage.getItem("ql_user");
-        if (cached) {
-          try {
-            setUser(JSON.parse(cached));
-          } catch {
-            setUser(null);
-          }
-        } else {
-          setUser(null);
-        }
       } finally {
         setLoading(false);
       }
@@ -153,7 +207,7 @@ export function AuthProvider({ children }) {
         email.trim(),
         password,
       );
-      return await syncFirebaseUser(credential.user);
+      return await syncFirebaseUser(credential.user, { freshLogin: true });
     } catch (err) {
       const message = readableError(
         err,
@@ -186,7 +240,10 @@ export function AuthProvider({ children }) {
       if (fullName) {
         await updateFirebaseProfile(credential.user, { displayName: fullName });
       }
-      return await syncFirebaseUser(credential.user, { full_name: fullName });
+      return await syncFirebaseUser(credential.user, {
+        full_name: fullName,
+        freshLogin: true,
+      });
     } catch (err) {
       const message = readableError(
         err,
@@ -207,13 +264,32 @@ export function AuthProvider({ children }) {
         "Firebase is not configured. Add your Firebase settings to the frontend .env file.",
       );
     }
+    if (googleInFlightRef.current) {
+      return googleInFlightRef.current;
+    }
+
+    googleProvider.setCustomParameters({ prompt: "select_account" });
+
+    const task = (async () => {
+      try {
+        const result = await signInWithPopup(auth, googleProvider);
+        return await syncFirebaseUser(result.user, { freshLogin: true });
+      } catch (err) {
+        if (err?.code === "auth/popup-blocked") {
+          await signInWithRedirect(auth, googleProvider);
+          return null;
+        }
+        const message = readableError(err, "Google sign-in failed.");
+        setError(message);
+        throw new Error(message);
+      }
+    })();
+
+    googleInFlightRef.current = task;
     try {
-      const result = await signInWithPopup(auth, googleProvider);
-      return await syncFirebaseUser(result.user);
-    } catch (err) {
-      const message = readableError(err, "Google sign-in failed.");
-      setError(message);
-      throw new Error(message);
+      return await task;
+    } finally {
+      googleInFlightRef.current = null;
     }
   };
 

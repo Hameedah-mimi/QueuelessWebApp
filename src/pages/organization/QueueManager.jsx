@@ -12,14 +12,24 @@ import {
   Clock,
   AlertCircle,
   X,
+  Check,
 } from "lucide-react";
+
+const TERMINAL_STATUSES = new Set([
+  "completed",
+  "cancelled",
+  "rejected",
+  "no_show",
+]);
 
 export default function OrgQueueManager() {
   const [queue, setQueue] = useState([]);
+  const [services, setServices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+
   const [walkinName, setWalkinName] = useState("");
-  const [walkinService, setWalkinService] = useState("");
+  const [walkinServiceId, setWalkinServiceId] = useState("");
   const [addingWalkin, setAddingWalkin] = useState(false);
   const [actionLoading, setActionLoading] = useState(null);
   const [error, setError] = useState(null);
@@ -31,30 +41,64 @@ export default function OrgQueueManager() {
     setError(null);
 
     try {
-      const res = await api.get("/api/v1/appointments/");
-      const raw = Array.isArray(res.data) ? res.data : res.data?.results || [];
+      const [aptRes, svcRes] = await Promise.allSettled([
+        api.get("/api/v1/appointments/", { params: { scope: "organization" } }),
+        api.get("/api/v1/manage/services/"),
+      ]);
 
-      const active = raw
-        .filter((item) => {
-          const s = (item.status || "").toLowerCase();
-          return s !== "completed" && s !== "cancelled";
-        })
-        .map((item, idx) => ({
-          id: item.id,
-          ticketNumber: `#${String(idx + 1).padStart(3, "0")}`,
-          customer_name:
-            item.customer_name || item.customer?.full_name || "Walk-in Client",
-          service_name:
-            item.service_name || item.service?.name || "General Service",
-          worker_name:
-            item.worker_name ||
-            item.worker?.full_name ||
-            "Next Available Specialist",
-          status: (item.status || "pending").toLowerCase(),
-          time: item.time || item.scheduled_time || "Walk-in",
-        }));
+      if (svcRes.status === "fulfilled") {
+        const svcList = Array.isArray(svcRes.value.data)
+          ? svcRes.value.data
+          : svcRes.value.data?.results || [];
+        setServices(svcList);
+        if (svcList.length > 0) {
+          setWalkinServiceId((prev) => prev || String(svcList[0].id));
+        }
+      }
 
-      setQueue(active);
+      if (aptRes.status === "fulfilled") {
+        const raw = Array.isArray(aptRes.value.data)
+          ? aptRes.value.data
+          : aptRes.value.data?.results || [];
+
+        const now = Date.now();
+        const active = raw
+          .filter((item) => {
+            const st = (item.status || "").toLowerCase();
+            if (TERMINAL_STATUSES.has(st)) return false;
+            if (
+              st === "in_progress" ||
+              st === "in_service" ||
+              st === "checked_in"
+            ) {
+              return true;
+            }
+            const endAt = item.end_at ? new Date(item.end_at).getTime() : null;
+            return endAt === null || endAt > now;
+          })
+          .map((item, idx) => ({
+            id: item.id,
+            ticketNumber: `#${String(idx + 1).padStart(3, "0")}`,
+            customer_name:
+              item.customer_name ||
+              item.customer?.full_name ||
+              "Walk-in Client",
+            service_name:
+              item.service_name || item.service?.name || "General Service",
+            worker_name:
+              item.worker_name ||
+              item.worker?.name ||
+              "Next Available Specialist",
+            status: (item.status || "pending").toLowerCase(),
+            allowed_actions: item.allowed_actions || [],
+            time: item.time || item.date || "Scheduled",
+            notes: item.notes || "",
+          }));
+
+        setQueue(active);
+      } else {
+        throw new Error("Appointments failed");
+      }
     } catch (err) {
       console.error("Queue fetch error:", err);
       setError("Unable to load live queue from server.");
@@ -70,18 +114,21 @@ export default function OrgQueueManager() {
     return () => clearInterval(timer);
   }, [loadQueue]);
 
-  const handleUpdate = async (id, status) => {
+  const handleAction = async (id, actionName) => {
     setActionLoading(id);
+    setFeedback(null);
     try {
-      await api.patch(`/api/v1/appointments/${id}/`, { status });
-      setQueue((prev) =>
-        status === "completed" || status === "cancelled"
-          ? prev.filter((q) => q.id !== id)
-          : prev.map((q) => (q.id === id ? { ...q, status } : q)),
-      );
+      await api.post(`/api/v1/appointments/${id}/${actionName}/`, {});
+      await loadQueue(true);
     } catch (err) {
-      console.error("Failed to update status", err);
-      loadQueue(true);
+      console.error(`Failed to ${actionName}:`, err);
+      setFeedback({
+        type: "error",
+        message:
+          err.response?.data?.error?.message ||
+          err.response?.data?.detail ||
+          "Could not update appointment status.",
+      });
     } finally {
       setActionLoading(null);
     }
@@ -89,18 +136,32 @@ export default function OrgQueueManager() {
 
   const handleAddWalkin = async (e) => {
     e.preventDefault();
-    if (!walkinName.trim()) return;
+    if (!walkinName.trim() || !walkinServiceId) return;
 
     setAddingWalkin(true);
     setFeedback(null);
     try {
+      const today = new Date().toISOString().split("T")[0];
+      const availRes = await api.get(
+        `/api/v1/services/${walkinServiceId}/availability/?date=${today}`,
+      );
+      const slots = availRes.data?.slots || [];
+      if (slots.length === 0) {
+        setFeedback({
+          type: "error",
+          message:
+            "No open slots left today for that service. Check operating hours or worker schedules.",
+        });
+        return;
+      }
+
+      const nextSlot = slots[0];
       await api.post("/api/v1/appointments/", {
-        customer_name: walkinName.trim(),
-        service_name: walkinService.trim() || "Walk-in Service",
-        status: "pending",
+        service: Number(walkinServiceId),
+        start_at: nextSlot.start,
+        notes: `Walk-in client: ${walkinName.trim()}`,
       });
       setWalkinName("");
-      setWalkinService("");
       setFeedback({
         type: "success",
         message: "Walk-in ticket added to the live queue.",
@@ -111,8 +172,9 @@ export default function OrgQueueManager() {
       setFeedback({
         type: "error",
         message:
+          err.response?.data?.error?.message ||
           err.response?.data?.detail ||
-          "Could not create walk-in ticket. Check backend connection.",
+          "Could not create walk-in ticket.",
       });
     } finally {
       setAddingWalkin(false);
@@ -124,18 +186,17 @@ export default function OrgQueueManager() {
       <RoleNavbar />
 
       <main className="lg:ml-64 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
-        {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2.5">
-              <Users className="text-teal-600" size={26} />
+              <Users className="text-teal-600" size={24} />
               <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
                 Live Queue Terminal
               </h1>
             </div>
             <p className="text-sm text-slate-500">
-              Call tickets, start waiting sessions, and issue in-person walk-in
-              tickets.
+              Confirm bookings, start sessions, complete visits, and issue
+              walk-in tickets.
             </p>
           </div>
 
@@ -153,7 +214,6 @@ export default function OrgQueueManager() {
           </button>
         </div>
 
-        {/* Feedback Banner */}
         <AnimatePresence>
           {feedback && (
             <motion.div
@@ -189,7 +249,6 @@ export default function OrgQueueManager() {
           )}
         </AnimatePresence>
 
-        {/* Error Alert */}
         {error && (
           <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold flex items-center justify-between gap-4">
             <div className="flex items-center gap-2.5">
@@ -207,7 +266,6 @@ export default function OrgQueueManager() {
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-          {/* Active Queue Feed */}
           <div className="lg:col-span-2">
             <div className="rounded-3xl p-6 border border-slate-200 bg-white shadow-sm space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
@@ -235,7 +293,15 @@ export default function OrgQueueManager() {
                 <div className="space-y-3">
                   <AnimatePresence initial={false}>
                     {queue.map((item, idx) => {
-                      const inSession = item.status === "in_progress";
+                      const inSession =
+                        item.status === "in_service" ||
+                        item.status === "in_progress";
+                      const canConfirm =
+                        item.allowed_actions.includes("confirm");
+                      const canStart = item.allowed_actions.includes("start");
+                      const canComplete =
+                        item.allowed_actions.includes("complete");
+                      const canCancel = item.allowed_actions.includes("cancel");
 
                       return (
                         <motion.div
@@ -279,7 +345,11 @@ export default function OrgQueueManager() {
                                       : "bg-amber-50 text-amber-700 border border-amber-200"
                                   }`}
                                 >
-                                  <p>{inSession ? "In Progress" : "Waiting"}</p>
+                                  <p>
+                                    {inSession
+                                      ? "In Progress"
+                                      : item.status.replace("_", " ")}
+                                  </p>
                                 </div>
                               </div>
                               <p className="text-xs text-slate-600 font-medium truncate">
@@ -288,6 +358,11 @@ export default function OrgQueueManager() {
                                   {item.worker_name}
                                 </strong>
                               </p>
+                              {item.notes && (
+                                <p className="text-[11px] text-teal-700 truncate">
+                                  {item.notes}
+                                </p>
+                              )}
                               <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
                                 <Clock size={12} />
                                 <p>{item.time}</p>
@@ -296,24 +371,36 @@ export default function OrgQueueManager() {
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
-                            {!inSession ? (
+                            {canConfirm && (
                               <button
                                 type="button"
                                 disabled={actionLoading === item.id}
-                                onClick={() =>
-                                  handleUpdate(item.id, "in_progress")
-                                }
+                                onClick={() => handleAction(item.id, "confirm")}
+                                className="px-3.5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition"
+                              >
+                                <Check size={14} />
+                                Confirm
+                              </button>
+                            )}
+
+                            {canStart && (
+                              <button
+                                type="button"
+                                disabled={actionLoading === item.id}
+                                onClick={() => handleAction(item.id, "start")}
                                 className="btn-primary text-xs px-4 py-2.5 rounded-xl font-bold inline-flex items-center gap-1.5 shadow-sm"
                               >
                                 <PlayCircle size={15} />
                                 Start Session
                               </button>
-                            ) : (
+                            )}
+
+                            {canComplete && (
                               <button
                                 type="button"
                                 disabled={actionLoading === item.id}
                                 onClick={() =>
-                                  handleUpdate(item.id, "completed")
+                                  handleAction(item.id, "complete")
                                 }
                                 className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs px-4 py-2.5 rounded-xl font-bold inline-flex items-center gap-1.5 shadow-sm transition"
                               >
@@ -322,16 +409,18 @@ export default function OrgQueueManager() {
                               </button>
                             )}
 
-                            <button
-                              type="button"
-                              disabled={actionLoading === item.id}
-                              onClick={() => handleUpdate(item.id, "cancelled")}
-                              className="p-2.5 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
-                              title="Cancel ticket"
-                              aria-label="Cancel ticket"
-                            >
-                              <XCircle size={18} />
-                            </button>
+                            {canCancel && (
+                              <button
+                                type="button"
+                                disabled={actionLoading === item.id}
+                                onClick={() => handleAction(item.id, "cancel")}
+                                className="p-2.5 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
+                                title="Cancel ticket"
+                                aria-label="Cancel ticket"
+                              >
+                                <XCircle size={18} />
+                              </button>
+                            )}
                           </div>
                         </motion.div>
                       );
@@ -354,18 +443,12 @@ export default function OrgQueueManager() {
             </div>
           </div>
 
-          {/* Issue In-Person Walk-In */}
           <div className="space-y-6 lg:sticky lg:top-8">
             <div className="rounded-3xl p-6 border border-slate-200 bg-white shadow-sm space-y-5">
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <h3 className="text-sm font-black text-slate-900">
                   Issue In-Person Walk-In
                 </h3>
-                <img
-                  src="/queless.png"
-                  alt="QueueLess"
-                  className="h-5 w-auto"
-                />
               </div>
 
               <form onSubmit={handleAddWalkin} className="space-y-4">
@@ -385,21 +468,29 @@ export default function OrgQueueManager() {
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Service Requested
+                    Select Service
                   </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Haircut, Consultation, Checkup"
-                    value={walkinService}
-                    onChange={(e) => setWalkinService(e.target.value)}
+                  <select
+                    required
+                    value={walkinServiceId}
+                    onChange={(e) => setWalkinServiceId(e.target.value)}
                     className="input text-sm"
-                  />
+                  >
+                    {services.length === 0 && (
+                      <option value="">Add a service first</option>
+                    )}
+                    {services.map((svc) => (
+                      <option key={svc.id} value={svc.id}>
+                        {svc.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <button
                   type="submit"
-                  disabled={addingWalkin}
-                  className="btn-primary w-full py-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm"
+                  disabled={addingWalkin || services.length === 0}
+                  className="btn-primary w-full py-3 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50"
                 >
                   <Plus size={15} />
                   {addingWalkin

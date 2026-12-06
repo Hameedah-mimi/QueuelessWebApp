@@ -91,7 +91,7 @@ export default function Notifications() {
               minute: "2-digit",
             })
           : n.time || "Recently",
-        type: n.type || n.notification_type || "",
+        type: n.kind || n.type || n.notification_type || "",
       }));
 
       setItems(parsed);
@@ -110,10 +110,7 @@ export default function Notifications() {
 
   const markAsRead = async (id) => {
     try {
-      await api.patch(`/api/v1/notifications/${id}/`, {
-        unread: false,
-        is_read: true,
-      });
+      await api.post(`/api/v1/notifications/${id}/read/`, {});
     } catch {
       // Optimistic update
     }
@@ -124,7 +121,7 @@ export default function Notifications() {
 
   const markAllRead = async () => {
     try {
-      await api.post("/api/v1/notifications/read-all/");
+      await api.post("/api/v1/notifications/read-all/", {});
     } catch {
       // Optimistic update
     }
@@ -168,7 +165,6 @@ export default function Notifications() {
       <RoleNavbar />
 
       <main className="lg:ml-64 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
-        {/* TOP HEADER */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-3">
@@ -213,7 +209,6 @@ export default function Notifications() {
           </div>
         </div>
 
-        {/* ERROR BANNER */}
         {error && (
           <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold flex items-center justify-between gap-4">
             <div className="flex items-center gap-2.5">
@@ -230,11 +225,8 @@ export default function Notifications() {
           </div>
         )}
 
-        {/* 2-COLUMN DESKTOP GRID */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-          {/* LEFT 2 COLUMNS: Feed */}
           <div className="lg:col-span-2 space-y-4">
-            {/* Filter Tabs */}
             <div className="rounded-2xl p-2 border border-slate-200 bg-white shadow-sm flex items-center gap-1.5 overflow-x-auto scrollbar-none">
               {[
                 { id: "all", label: "All Updates", count: items.length },
@@ -268,7 +260,6 @@ export default function Notifications() {
               ))}
             </div>
 
-            {/* Notification List */}
             <div className="rounded-3xl border border-slate-200 bg-white shadow-sm overflow-hidden divide-y divide-slate-100">
               {loading ? (
                 <div className="py-16 flex flex-col items-center justify-center gap-4">
@@ -378,7 +369,6 @@ export default function Notifications() {
             </div>
           </div>
 
-          {/* RIGHT COLUMN: Delivery Preferences */}
           <div className="space-y-6 lg:sticky lg:top-8">
             <div className="rounded-3xl p-6 border border-slate-200 bg-white shadow-sm space-y-5">
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -388,11 +378,6 @@ export default function Notifications() {
                     Delivery Channels
                   </h3>
                 </div>
-                <img
-                  src="/queless.png"
-                  alt="QueueLess"
-                  className="h-5 w-auto"
-                />
               </div>
 
               <div className="space-y-4 text-xs">

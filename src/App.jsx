@@ -6,6 +6,7 @@ import ProtectedRoute from "./components/ProtectedRoute";
 import Landing from "./pages/Landing";
 import Login from "./pages/auth/Login";
 import Register from "./pages/auth/Register";
+import ForgotPassword from "./pages/auth/Forgot-password";
 
 // Customer Pages
 import CustomerHome from "./pages/customer/Home";
@@ -112,6 +113,15 @@ export default function App() {
               </GuestRoute>
             }
           />
+          <Route
+            path="/forgot-password"
+            element={
+              <GuestRoute>
+                <ForgotPassword />
+              </GuestRoute>
+            }
+          />
+          <Route path="/contact" element={<Contact />} />
           <Route path="/contact" element={<Contact />} />
 
           {/* Customer Routes */}

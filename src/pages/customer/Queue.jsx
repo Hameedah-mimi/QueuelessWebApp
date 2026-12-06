@@ -14,6 +14,38 @@ import {
   XCircle,
 } from "lucide-react";
 
+const ACTIVE_QUEUE_STATUSES = new Set([
+  "pending",
+  "confirmed",
+  "rescheduled",
+  "checked_in",
+  "in_queue",
+  "in_service",
+  "in_progress",
+]);
+
+function isLiveTicket(a, nowMs) {
+  const st = (a.status || "").toLowerCase();
+  if (!ACTIVE_QUEUE_STATUSES.has(st)) return false;
+  if (st === "in_progress" || st === "in_service" || st === "checked_in") {
+    return true;
+  }
+  const endRaw = a.end_at;
+  if (endRaw) {
+    const endMs = new Date(endRaw).getTime();
+    if (!Number.isNaN(endMs)) return endMs > nowMs;
+  }
+  const startRaw = a.start_at || a.scheduled_at;
+  if (startRaw) {
+    const startMs = new Date(startRaw).getTime();
+    if (!Number.isNaN(startMs)) {
+      const mins = Number(a.duration_minutes || a.duration || 45);
+      return startMs + mins * 60000 > nowMs;
+    }
+  }
+  return true;
+}
+
 export default function Queue() {
   const [activeTicket, setActiveTicket] = useState(null);
   const [ahead, setAhead] = useState(0);
@@ -30,22 +62,17 @@ export default function Queue() {
     setError(null);
 
     try {
-      const res = await api.get("/api/v1/appointments/");
-      const raw = Array.isArray(res.data) ? res.data : res.data?.results || [];
-
-      const myTicket = raw.find((a) => {
-        const s = (a.status || "").toLowerCase();
-        return s === "in_progress" || s === "pending";
+      const res = await api.get("/api/v1/appointments/", {
+        params: { scope: "personal" },
       });
+      const raw = Array.isArray(res.data) ? res.data : res.data?.results || [];
+      const nowMs = Date.now();
+      const liveTickets = raw.filter((a) => isLiveTicket(a, nowMs));
 
+      const myTicket = liveTickets[0] || null;
       if (myTicket) {
         setActiveTicket(myTicket);
-        const othersAhead = raw.filter(
-          (a) =>
-            a.id !== myTicket.id &&
-            (a.status || "").toLowerCase() === "pending",
-        ).length;
-        setAhead(othersAhead);
+        setAhead(Math.max(0, liveTickets.length - 1));
       } else {
         setActiveTicket(null);
         setAhead(0);
@@ -71,8 +98,8 @@ export default function Queue() {
     setLeaving(true);
     setFeedback(null);
     try {
-      await api.patch(`/api/v1/appointments/${activeTicket.id}/`, {
-        status: "cancelled",
+      await api.post(`/api/v1/appointments/${activeTicket.id}/cancel/`, {
+        reason: "Surrendered virtual queue spot",
       });
       setActiveTicket(null);
       setShowLeaveModal(false);
@@ -86,21 +113,23 @@ export default function Queue() {
       setFeedback({
         type: "error",
         message:
-          err.response?.data?.detail || "Could not cancel your queue ticket.",
+          err.response?.data?.error?.message ||
+          err.response?.data?.detail ||
+          "Could not cancel your queue ticket.",
       });
     } finally {
       setLeaving(false);
     }
   };
 
-  const inChair = (activeTicket?.status || "").toLowerCase() === "in_progress";
+  const st = (activeTicket?.status || "").toLowerCase();
+  const inSession = st === "in_service" || st === "in_progress";
 
   return (
     <div className="min-h-screen bg-slate-50">
       <RoleNavbar />
 
       <main className="lg:ml-64 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
-        {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
@@ -125,7 +154,6 @@ export default function Queue() {
           </button>
         </div>
 
-        {/* Feedback Banner */}
         <AnimatePresence>
           {feedback && (
             <motion.div
@@ -161,7 +189,6 @@ export default function Queue() {
           )}
         </AnimatePresence>
 
-        {/* Error Alert */}
         {error && (
           <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold flex items-center justify-between gap-4">
             <div className="flex items-center gap-2.5">
@@ -197,36 +224,24 @@ export default function Queue() {
             className="max-w-xl mx-auto space-y-5"
           >
             <div className="rounded-3xl border border-slate-200 bg-white shadow-sm overflow-hidden">
-              {/* Ticket Header Banner */}
               <div className="bg-[#102A43] text-white px-6 py-5 flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="bg-white/95 rounded-xl px-2.5 py-1.5">
-                    <img
-                      src="/queless.png"
-                      alt="QueueLess"
-                      className="h-5 w-auto"
-                    />
-                  </div>
-                  <div>
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-teal-300">
-                      Live Digital Pass
-                    </p>
-                    <p className="text-xs font-bold text-white">
-                      {activeTicket.organization_name ||
-                        activeTicket.organization?.name ||
-                        activeTicket.org ||
-                        "Service Venue"}
-                    </p>
-                  </div>
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-teal-300">
+                    Live Digital Pass
+                  </p>
+                  <p className="text-sm font-bold text-white mt-0.5">
+                    {activeTicket.organization_name ||
+                      activeTicket.organization?.name ||
+                      "Service Venue"}
+                  </p>
                 </div>
 
-                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-bold">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-bold capitalize">
                   <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                  <p>{inChair ? "In Progress" : "In Line"}</p>
+                  <p>{inSession ? "In Progress" : st.replace("_", " ")}</p>
                 </div>
               </div>
 
-              {/* Ticket Body */}
               <div className="p-8 text-center space-y-5">
                 <div className="space-y-1">
                   <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -245,10 +260,7 @@ export default function Queue() {
                   </p>
                   {(activeTicket.date || activeTicket.time) && (
                     <p className="text-xs text-slate-500">
-                      {activeTicket.date || activeTicket.scheduled_date}{" "}
-                      {activeTicket.time || activeTicket.scheduled_time
-                        ? `at ${activeTicket.time || activeTicket.scheduled_time}`
-                        : ""}
+                      {activeTicket.date} at {activeTicket.time}
                     </p>
                   )}
                 </div>
@@ -320,7 +332,6 @@ export default function Queue() {
         )}
       </main>
 
-      {/* Leave Queue Confirmation Modal */}
       <AnimatePresence>
         {showLeaveModal && (
           <motion.div
@@ -345,7 +356,7 @@ export default function Queue() {
                   </h3>
                   <p className="text-xs text-slate-500 leading-relaxed">
                     Are you sure you want to surrender your current spot in
-                    line? You will need to rejoin if you change your mind.
+                    line? You will need to rebook if you change your mind.
                   </p>
                 </div>
               </div>

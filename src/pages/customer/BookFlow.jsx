@@ -26,24 +26,30 @@ import {
 const FALLBACK_VENUE_IMAGE =
   "https://images.unsplash.com/photo-1521791136064-7986c2920216?auto=format&fit=crop&w=1400&q=80";
 
-const ALL_TIME_SLOTS = [
-  "09:00 AM",
-  "10:00 AM",
-  "11:00 AM",
-  "12:00 PM",
-  "01:00 PM",
-  "02:00 PM",
-  "03:00 PM",
-  "04:00 PM",
-  "05:00 PM",
-  "06:00 PM",
-];
-
 const STEPS = [
   { id: 0, label: "Service & Specialist" },
   { id: 1, label: "Date & Time" },
   { id: 2, label: "Review & Confirm" },
 ];
+
+function getLocalToday() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function formatSlotTime(iso) {
+  try {
+    return new Date(iso).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return iso;
+  }
+}
 
 export default function BookFlow() {
   const { orgId } = useParams();
@@ -54,20 +60,22 @@ export default function BookFlow() {
 
   const [step, setStep] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadingSlots, setLoadingSlots] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
 
   const [org, setOrg] = useState(null);
   const [services, setServices] = useState([]);
   const [workers, setWorkers] = useState([]);
-  const [existingBookings, setExistingBookings] = useState([]);
+  const [availableSlots, setAvailableSlots] = useState([]);
 
   const [selectedServiceId, setSelectedServiceId] = useState(
     serviceIdParam || null,
   );
-  const [selectedWorkerId, setSelectedWorkerId] = useState(null);
-  const [date, setDate] = useState(new Date().toISOString().split("T")[0]);
-  const [time, setTime] = useState("");
+  const [selectedWorkerId, setSelectedWorkerId] = useState("");
+  const [date, setDate] = useState(getLocalToday);
+  const [selectedSlot, setSelectedSlot] = useState(null);
+  const [notes, setNotes] = useState("");
 
   const formatNaira = (amt) =>
     new Intl.NumberFormat("en-NG", {
@@ -77,17 +85,38 @@ export default function BookFlow() {
     }).format(amt || 0);
 
   useEffect(() => {
+    if (!orgId || orgId === "undefined") {
+      setError("Invalid organization selected.");
+      setLoading(false);
+      return;
+    }
+
     async function initBooking() {
       setLoading(true);
       setError(null);
       try {
-        const [orgRes, svcRes, wrkRes] = await Promise.allSettled([
+        const [orgRes, svcRes] = await Promise.allSettled([
           api.get(`/api/v1/organizations/${orgId}/`),
           api.get(`/api/v1/services/?organization=${orgId}`),
-          api.get("/api/v1/auth/users/?role=worker"),
         ]);
 
-        if (orgRes.status === "fulfilled") setOrg(orgRes.value.data);
+        if (orgRes.status === "fulfilled") {
+          const orgData = orgRes.value.data;
+          setOrg(orgData);
+          if (Array.isArray(orgData.workers)) {
+            setWorkers(orgData.workers);
+          }
+          if (
+            (!svcRes || svcRes.status !== "fulfilled") &&
+            Array.isArray(orgData.services)
+          ) {
+            setServices(orgData.services);
+            if (!serviceIdParam && orgData.services.length > 0) {
+              setSelectedServiceId(orgData.services[0].id);
+            }
+          }
+        }
+
         if (svcRes.status === "fulfilled") {
           const list = Array.isArray(svcRes.value.data)
             ? svcRes.value.data
@@ -96,13 +125,6 @@ export default function BookFlow() {
           if (!serviceIdParam && list.length > 0) {
             setSelectedServiceId(list[0].id);
           }
-        }
-        if (wrkRes.status === "fulfilled") {
-          const wrkList = Array.isArray(wrkRes.value.data)
-            ? wrkRes.value.data
-            : wrkRes.value.data?.results || [];
-          setWorkers(wrkList);
-          if (wrkList.length > 0) setSelectedWorkerId(wrkList[0].id);
         }
       } catch (err) {
         console.error("Error loading booking data:", err);
@@ -114,43 +136,39 @@ export default function BookFlow() {
     initBooking();
   }, [orgId, serviceIdParam]);
 
-  const checkWorkerAvailability = useCallback(async () => {
-    if (!date) return;
-
-    try {
-      const res = await api.get("/api/v1/appointments/");
-      const raw = Array.isArray(res.data) ? res.data : res.data?.results || [];
-
-      const bookedTimes = raw
-        .filter((b) => {
-          const sameWorker = selectedWorkerId
-            ? String(b.worker?.id || b.worker) === String(selectedWorkerId)
-            : String(b.organization?.id || b.organization) === String(orgId);
-          const sameDate = String(b.date || b.scheduled_date) === String(date);
-          const active = (b.status || "").toLowerCase() !== "cancelled";
-          return sameWorker && sameDate && active;
-        })
-        .map((b) => (b.time || b.scheduled_time || "").trim());
-
-      setExistingBookings(bookedTimes);
-    } catch {
-      setExistingBookings([]);
-    }
-  }, [selectedWorkerId, orgId, date]);
-
-  useEffect(() => {
-    checkWorkerAvailability();
-  }, [checkWorkerAvailability]);
-
   const selectedService =
     services.find((s) => String(s.id) === String(selectedServiceId)) ||
     services[0];
-  const selectedWorker =
-    workers.find((w) => String(w.id) === String(selectedWorkerId)) ||
-    workers[0];
+  const selectedWorker = workers.find(
+    (w) => String(w.id) === String(selectedWorkerId),
+  );
+  const workerFee = Number(org?.worker_selection_fee || 0);
+  const appliedWorkerFee = selectedWorkerId ? workerFee : 0;
+  const totalDue = Number(selectedService?.price || 0) + appliedWorkerFee;
+  // Fetch genuinely open slots from Django availability engine
+  const fetchOpenSlots = useCallback(async () => {
+    if (!selectedService?.id || !date) return;
+    setLoadingSlots(true);
+    try {
+      const workerParam = selectedWorkerId ? `&worker=${selectedWorkerId}` : "";
+      const { data } = await api.get(
+        `/api/v1/services/${selectedService.id}/availability/?date=${date}${workerParam}`,
+      );
+      setAvailableSlots(Array.isArray(data?.slots) ? data.slots : []);
+    } catch (err) {
+      console.error("Failed to fetch availability:", err);
+      setAvailableSlots([]);
+    } finally {
+      setLoadingSlots(false);
+    }
+  }, [selectedService?.id, date, selectedWorkerId]);
+
+  useEffect(() => {
+    fetchOpenSlots();
+  }, [fetchOpenSlots]);
 
   const handleConfirmBooking = async () => {
-    if (!time) {
+    if (!selectedSlot?.start || !selectedService?.id) {
       setError("Please select an available time slot.");
       return;
     }
@@ -159,31 +177,28 @@ export default function BookFlow() {
     setError(null);
     try {
       const payload = {
-        organization: orgId,
-        service: selectedService?.id,
-        service_name: selectedService?.name,
-        worker: selectedWorker?.id ?? null,
-        worker_name:
-          selectedWorker?.full_name ||
-          selectedWorker?.email ||
-          "Any Available Specialist",
-        date,
-        time,
-        price: selectedService?.price || 0,
-        status: "confirmed",
-        payment_method: "pay_at_venue",
-        payment_status: "pending",
+        service: selectedService.id,
+        start_at: selectedSlot.start,
+        notes: notes.trim(),
       };
+      if (selectedWorkerId) {
+        payload.worker = Number(selectedWorkerId);
+      }
+      if (chosenWorkerId) {
+        payload.worker = Number(chosenWorkerId);
+      }
 
       await api.post("/api/v1/appointments/", payload);
       setStep(3);
     } catch (err) {
       console.error("Booking post failed:", err);
       const detail =
-        err.response?.data?.time?.[0] ||
+        err.response?.data?.error?.message ||
         err.response?.data?.detail ||
-        "This slot was just taken by another client. Please pick another available time.";
+        "That time is no longer available. Please choose another slot.";
       setError(detail);
+      setSelectedSlot(null);
+      fetchOpenSlots();
     } finally {
       setSubmitting(false);
     }
@@ -223,7 +238,6 @@ export default function BookFlow() {
       <RoleNavbar />
 
       <main className="lg:ml-64 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
-        {/* Top Navigation */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <button
             type="button"
@@ -240,19 +254,18 @@ export default function BookFlow() {
                 const done = step > s.id;
                 const active = step === s.id;
                 return (
-                  <div key={s.id} className="flex items-center gap-2">
-                    <div
-                      className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold border transition ${
-                        done
-                          ? "bg-teal-50 border-teal-200 text-teal-700"
-                          : active
-                            ? "bg-[#102A43] border-[#102A43] text-white shadow-sm"
-                            : "bg-white border-slate-200 text-slate-400"
-                      }`}
-                    >
-                      {done ? <Check size={13} /> : <p>{idx + 1}.</p>}
-                      <p className="hidden sm:block">{s.label}</p>
-                    </div>
+                  <div
+                    key={s.id}
+                    className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold border transition ${
+                      done
+                        ? "bg-teal-50 border-teal-200 text-teal-700"
+                        : active
+                          ? "bg-[#102A43] border-[#102A43] text-white shadow-sm"
+                          : "bg-white border-slate-200 text-slate-400"
+                    }`}
+                  >
+                    {done ? <Check size={13} /> : <p>{idx + 1}.</p>}
+                    <p className="hidden sm:block">{s.label}</p>
                   </div>
                 );
               })}
@@ -260,11 +273,15 @@ export default function BookFlow() {
           )}
         </div>
 
-        {/* Venue Header Banner */}
         {step < 3 && org && (
           <div className="relative rounded-3xl overflow-hidden bg-[#102A43] text-white shadow-sm border border-slate-200 h-32 sm:h-36">
             <img
-              src={org.image || org.avatar_url || FALLBACK_VENUE_IMAGE}
+              src={
+                org.image ||
+                org.cover_url ||
+                org.logo_url ||
+                FALLBACK_VENUE_IMAGE
+              }
               alt={org.name}
               className="absolute inset-0 w-full h-full object-cover"
             />
@@ -282,11 +299,6 @@ export default function BookFlow() {
                   {org.location || org.address || "Verified QueueLess Partner"}
                 </p>
               </div>
-              <img
-                src="/queless.png"
-                alt="QueueLess"
-                className="hidden sm:block h-8 w-auto bg-white/95 rounded-xl px-2.5 py-1.5 shadow-sm"
-              />
             </div>
           </div>
         )}
@@ -298,7 +310,6 @@ export default function BookFlow() {
           </div>
         )}
 
-        {/* STEP 3: BOOKING CONFIRMED */}
         {step === 3 ? (
           <motion.div
             initial={{ opacity: 0, y: 14 }}
@@ -328,15 +339,13 @@ export default function BookFlow() {
                   </p>
                   <p className="text-slate-500">
                     Specialist:{" "}
-                    {selectedWorker?.full_name ||
-                      selectedWorker?.email ||
-                      "Assigned Staff"}
+                    {selectedWorker?.name ||
+                      selectedWorker?.full_name ||
+                      "Assigned Specialist"}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <div className="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 font-bold">
-                    <p>Confirmed</p>
-                  </div>
+                <div className="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 font-bold">
+                  <p>Confirmed</p>
                 </div>
               </div>
 
@@ -346,7 +355,7 @@ export default function BookFlow() {
                     Scheduled Slot
                   </p>
                   <p className="font-bold text-slate-900">
-                    {date} at {time}
+                    {date} at {formatSlotTime(selectedSlot?.start)}
                   </p>
                 </div>
                 <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-100 space-y-1">
@@ -361,16 +370,9 @@ export default function BookFlow() {
               </div>
 
               <div className="pt-4 border-t border-slate-100 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <img
-                    src="/queless.png"
-                    alt="QueueLess"
-                    className="h-4 w-auto"
-                  />
-                  <p className="text-slate-500 font-medium">
-                    Amount Due Upon Arrival
-                  </p>
-                </div>
+                <p className="text-slate-500 font-medium">
+                  Amount Due Upon Arrival
+                </p>
                 <p className="text-xl font-black text-teal-600">
                   {formatNaira(selectedService?.price)}
                 </p>
@@ -393,11 +395,9 @@ export default function BookFlow() {
             </div>
           </motion.div>
         ) : (
-          /* STEPS 0, 1, 2 */
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
             <div className="lg:col-span-2">
               <AnimatePresence mode="wait">
-                {/* Step 0: Service & Specialist */}
                 {step === 0 && (
                   <motion.div
                     key="step-0"
@@ -426,7 +426,10 @@ export default function BookFlow() {
                               <button
                                 key={svc.id}
                                 type="button"
-                                onClick={() => setSelectedServiceId(svc.id)}
+                                onClick={() => {
+                                  setSelectedServiceId(svc.id);
+                                  setSelectedSlot(null);
+                                }}
                                 className={`text-left p-4 rounded-2xl border transition flex items-start justify-between gap-3 ${
                                   active
                                     ? "border-teal-500 ring-2 ring-teal-500/20 bg-teal-50/40"
@@ -458,11 +461,42 @@ export default function BookFlow() {
                           Choose Specialist
                         </h2>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Select your preferred professional.
+                          Select a specific specialist or any available team
+                          member.
                         </p>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedWorkerId("");
+                            setSelectedSlot(null);
+                          }}
+                          className={`text-left p-4 rounded-2xl border transition flex items-center gap-3 ${
+                            selectedWorkerId === ""
+                              ? "border-teal-500 ring-2 ring-teal-500/20 bg-teal-50/40"
+                              : "border-slate-200 bg-white hover:border-teal-300"
+                          }`}
+                        >
+                          <div className="w-10 h-10 rounded-xl bg-teal-50 text-teal-700 flex items-center justify-center shrink-0">
+                            <Sparkles size={18} />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="font-bold text-slate-900 text-sm">
+                              Any Available Specialist
+                            </p>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              Shows the most open time slots
+                            </p>
+                            {workerFee > 0 && (
+                              <p className="text-[11px] font-bold text-teal-700 mt-0.5">
+                                +{formatNaira(workerFee)} specialist choice fee
+                              </p>
+                            )}
+                          </div>
+                        </button>
+
                         {workers.map((w) => {
                           const active =
                             String(selectedWorkerId) === String(w.id);
@@ -470,43 +504,47 @@ export default function BookFlow() {
                             <button
                               key={w.id}
                               type="button"
-                              onClick={() => setSelectedWorkerId(w.id)}
+                              onClick={() => {
+                                setSelectedWorkerId(w.id);
+                                setSelectedSlot(null);
+                              }}
                               className={`text-left p-4 rounded-2xl border transition flex items-center gap-3 ${
                                 active
                                   ? "border-teal-500 ring-2 ring-teal-500/20 bg-teal-50/40"
                                   : "border-slate-200 bg-white hover:border-teal-300"
                               }`}
                             >
-                              <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center shrink-0">
-                                <User size={18} />
+                              <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 overflow-hidden">
+                                {w.photo_url ? (
+                                  <img
+                                    src={w.photo_url}
+                                    alt={w.name}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <User size={18} />
+                                )}
                               </div>
                               <div className="min-w-0">
                                 <p className="font-bold text-slate-900 text-sm truncate">
-                                  {w.full_name || w.email}
+                                  {w.name || w.full_name}
                                 </p>
-                                <p className="text-xs text-slate-500 mt-0.5">
-                                  Available for Bookings
+                                <p className="text-xs text-slate-500 mt-0.5 truncate">
+                                  {w.role_title || "Specialist"}
                                 </p>
                               </div>
                             </button>
                           );
                         })}
-
-                        {workers.length === 0 && (
-                          <div className="col-span-full rounded-2xl p-5 bg-slate-50 border border-slate-200 text-xs text-slate-500">
-                            Any available specialist at{" "}
-                            {org?.name || "the venue"} will attend to you upon
-                            arrival.
-                          </div>
-                        )}
                       </div>
                     </div>
 
                     <div className="flex justify-end pt-3 border-t border-slate-100">
                       <button
                         type="button"
+                        disabled={!selectedService}
                         onClick={next}
-                        className="btn-primary text-xs px-6 py-3 rounded-xl font-bold inline-flex items-center gap-2 shadow-sm"
+                        className="btn-primary text-xs px-6 py-3 rounded-xl font-bold inline-flex items-center gap-2 shadow-sm disabled:opacity-50"
                       >
                         Next: Choose Available Slot
                         <ArrowRight size={14} />
@@ -515,7 +553,6 @@ export default function BookFlow() {
                   </motion.div>
                 )}
 
-                {/* Step 1: Date & Time */}
                 {step === 1 && (
                   <motion.div
                     key="step-1"
@@ -527,11 +564,11 @@ export default function BookFlow() {
                   >
                     <div>
                       <h2 className="text-lg font-black text-slate-900">
-                        Select Date & Available Time
+                        Select Date & Open Time
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Conflicting slots are automatically locked out to
-                        prevent double booking.
+                        Only unbooked slots within the organization's schedule
+                        are shown.
                       </p>
                     </div>
 
@@ -547,11 +584,11 @@ export default function BookFlow() {
                         <input
                           type="date"
                           required
-                          min={new Date().toISOString().split("T")[0]}
+                          min={getLocalToday()}
                           value={date}
                           onChange={(e) => {
                             setDate(e.target.value);
-                            setTime("");
+                            setSelectedSlot(null);
                           }}
                           className="input pl-10"
                         />
@@ -560,46 +597,50 @@ export default function BookFlow() {
 
                     <div>
                       <label className="block text-xs font-bold text-slate-700 mb-2.5">
-                        Available Time Slots on {date}
+                        Open Time Slots on {date}
                       </label>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5">
-                        {ALL_TIME_SLOTS.map((slot) => {
-                          const isBooked = existingBookings.includes(slot);
-                          const isSelected = time === slot;
-
-                          return (
-                            <button
-                              key={slot}
-                              type="button"
-                              disabled={isBooked}
-                              onClick={() => setTime(slot)}
-                              className={`p-3 rounded-2xl text-xs font-bold transition flex flex-col items-center justify-center border ${
-                                isBooked
-                                  ? "bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-60"
-                                  : isSelected
+                      {loadingSlots ? (
+                        <div className="py-8 text-center text-xs text-slate-400">
+                          Checking live specialist availability...
+                        </div>
+                      ) : availableSlots.length > 0 ? (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5">
+                          {availableSlots.map((slot) => {
+                            const isSelected =
+                              selectedSlot?.start === slot.start;
+                            return (
+                              <button
+                                key={slot.start}
+                                type="button"
+                                onClick={() => setSelectedSlot(slot)}
+                                className={`p-3 rounded-2xl text-xs font-bold transition flex flex-col items-center justify-center border ${
+                                  isSelected
                                     ? "bg-teal-600 text-white border-teal-600 shadow-sm"
                                     : "bg-white border-slate-200 text-slate-800 hover:border-teal-400 hover:bg-slate-50"
-                              }`}
-                            >
-                              <p>{slot}</p>
-                              <p
-                                className={`text-[10px] mt-0.5 font-medium ${
-                                  isSelected
-                                    ? "text-teal-100"
-                                    : "text-slate-400"
                                 }`}
                               >
-                                {isBooked
-                                  ? "Booked"
-                                  : isSelected
-                                    ? "Selected"
-                                    : "Available"}
-                              </p>
-                            </button>
-                          );
-                        })}
-                      </div>
+                                <p>{formatSlotTime(slot.start)}</p>
+                                <p
+                                  className={`text-[10px] mt-0.5 font-medium ${
+                                    isSelected
+                                      ? "text-teal-100"
+                                      : "text-slate-400"
+                                  }`}
+                                >
+                                  {isSelected ? "Selected" : "Available"}
+                                </p>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="p-6 rounded-2xl bg-slate-50 border border-dashed border-slate-200 text-center text-xs text-slate-500">
+                          No open slots available on {date}. The business may be
+                          closed, fully booked, or needs opening hours &
+                          specialists configured.
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-between pt-4 border-t border-slate-100">
@@ -613,7 +654,7 @@ export default function BookFlow() {
                       <button
                         type="button"
                         onClick={next}
-                        disabled={!date || !time}
+                        disabled={!date || !selectedSlot}
                         className="btn-primary text-xs px-6 py-3 rounded-xl font-bold inline-flex items-center gap-2 shadow-sm disabled:opacity-50"
                       >
                         Next: Review
@@ -623,7 +664,6 @@ export default function BookFlow() {
                   </motion.div>
                 )}
 
-                {/* Step 2: Final Review */}
                 {step === 2 && (
                   <motion.div
                     key="step-2"
@@ -653,18 +693,29 @@ export default function BookFlow() {
                       <div className="flex items-center justify-between py-2.5 border-b border-slate-100">
                         <p className="text-slate-500">Specialist</p>
                         <p className="font-bold text-slate-900">
-                          {selectedWorker?.full_name ||
-                            selectedWorker?.email ||
-                            "Assigned Staff"}
+                          {selectedWorker?.name ||
+                            selectedWorker?.full_name ||
+                            "Any Available Specialist"}
                         </p>
                       </div>
                       <div className="flex items-center justify-between py-2.5 border-b border-slate-100">
                         <p className="text-slate-500">Reserved Slot</p>
                         <p className="font-bold text-slate-900">
-                          {date} at {time}
+                          {date} at {formatSlotTime(selectedSlot?.start)}
                         </p>
                       </div>
                     </div>
+
+                    <label className="block text-xs font-bold text-slate-700">
+                      Notes for Specialist (Optional)
+                      <textarea
+                        rows={2}
+                        className="input mt-1.5 py-2 text-sm"
+                        placeholder="Any preferences or special requests..."
+                        value={notes}
+                        onChange={(e) => setNotes(e.target.value)}
+                      />
+                    </label>
 
                     <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-start gap-3">
                       <Banknote
@@ -704,17 +755,12 @@ export default function BookFlow() {
               </AnimatePresence>
             </div>
 
-            {/* Sidebar Sticky Summary */}
+            {/* Sidebar Summary */}
             <div className="rounded-3xl p-6 border border-slate-200 bg-white shadow-sm space-y-5 lg:sticky lg:top-8">
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <h3 className="text-sm font-black text-slate-900">
                   Booking Summary
                 </h3>
-                <img
-                  src="/queless.png"
-                  alt="QueueLess"
-                  className="h-5 w-auto"
-                />
               </div>
 
               <div className="space-y-1.5">
@@ -732,11 +778,11 @@ export default function BookFlow() {
                     mins
                   </p>
                 </div>
-                {time && (
+                {selectedSlot && (
                   <div className="flex items-center gap-1.5 text-xs text-slate-600 font-semibold pt-1">
                     <Calendar size={13} className="text-teal-600" />
                     <p>
-                      {date} at {time}
+                      {date} at {formatSlotTime(selectedSlot.start)}
                     </p>
                   </div>
                 )}
@@ -749,6 +795,14 @@ export default function BookFlow() {
                     {formatNaira(selectedService?.price)}
                   </p>
                 </div>
+                {appliedWorkerFee > 0 && (
+                  <div className="flex justify-between text-slate-500">
+                    <p>Specialist Selection Fee</p>
+                    <p className="font-bold text-slate-900">
+                      {formatNaira(appliedWorkerFee)}
+                    </p>
+                  </div>
+                )}
                 <div className="flex justify-between text-slate-500">
                   <p>Online Booking Fee</p>
                   <p className="font-bold text-emerald-600 font-mono">₦0.00</p>

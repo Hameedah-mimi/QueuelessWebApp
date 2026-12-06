@@ -23,25 +23,15 @@ import {
 const FALLBACK_VENUE_IMAGE =
   "https://images.unsplash.com/photo-1521791136064-7986c2920216?auto=format&fit=crop&w=1400&q=85";
 
-function normalizeTimeForInput(rawTime) {
-  if (!rawTime) return "";
-  const str = String(rawTime).trim();
-  // Already HH:mm or HH:mm:ss
-  const twentyFourMatch = str.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
-  if (twentyFourMatch) {
-    return `${twentyFourMatch[1].padStart(2, "0")}:${twentyFourMatch[2]}`;
+function formatSlotTime(iso) {
+  try {
+    return new Date(iso).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return iso;
   }
-  // Handle 12-hour format like "10:00 AM" / "2:30 PM"
-  const twelveHourMatch = str.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
-  if (twelveHourMatch) {
-    let hours = parseInt(twelveHourMatch[1], 10);
-    const mins = twelveHourMatch[2];
-    const period = twelveHourMatch[3].toUpperCase();
-    if (period === "PM" && hours !== 12) hours += 12;
-    if (period === "AM" && hours === 12) hours = 0;
-    return `${String(hours).padStart(2, "0")}:${mins}`;
-  }
-  return "";
 }
 
 export default function AppointmentDetail() {
@@ -55,11 +45,12 @@ export default function AppointmentDetail() {
   const [rescheduleError, setRescheduleError] = useState(null);
   const [feedback, setFeedback] = useState(null);
 
-  // Modals
   const [showReschedule, setShowReschedule] = useState(false);
   const [showCancelModal, setShowCancelModal] = useState(false);
   const [newDate, setNewDate] = useState("");
-  const [newTime, setNewTime] = useState("");
+  const [rescheduleSlots, setRescheduleSlots] = useState([]);
+  const [loadingSlots, setLoadingSlots] = useState(false);
+  const [selectedSlotStart, setSelectedSlotStart] = useState("");
 
   const formatNaira = (amt) =>
     new Intl.NumberFormat("en-NG", {
@@ -68,45 +59,36 @@ export default function AppointmentDetail() {
       maximumFractionDigits: 0,
     }).format(amt || 0);
 
+  const mapAppointment = (d) => ({
+    id: d.id,
+    service: d.service_name || d.service?.name || "Specialized Service",
+    serviceId: d.service?.id || null,
+    org: d.organization_name || d.organization?.name || "Service Center",
+    orgId: d.organization?.id || null,
+    worker: d.worker_name || d.worker?.name || "Assigned Specialist",
+    workerId: d.worker?.id || null,
+    start_at: d.start_at,
+    cancel_deadline: d.cancel_deadline,
+    allowed_actions: d.allowed_actions || [],
+    date: d.date || "Today",
+    time: d.time || "Scheduled",
+    duration: d.duration || d.duration_minutes || 45,
+    price: parseFloat(d.price || d.service?.price || 0),
+    status: (d.status || "pending").toLowerCase(),
+    location:
+      d.organization?.location || d.organization?.address || "Lagos, Nigeria",
+    phone: d.organization?.phone || "+234 812 345 6789",
+    image: d.organization?.image || d.organization?.cover_url || null,
+  });
+
   const fetchDetail = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const res = await api.get(`/api/v1/appointments/${id}/`);
-      const d = res.data;
-      const rawDate = d.date || d.scheduled_date || "";
-      const rawTime = d.time || d.scheduled_time || "";
-
-      setApt({
-        id: d.id,
-        service:
-          d.service_name ||
-          d.service?.name ||
-          d.service ||
-          "Specialized Service",
-        org:
-          d.organization_name ||
-          d.organization?.name ||
-          d.org ||
-          "Service Center",
-        orgId: d.organization?.id || d.organization_id || d.org_id || null,
-        worker: d.worker_name || d.worker?.full_name || "Assigned Specialist",
-        workerId: d.worker?.id || d.worker || null,
-        date: rawDate || "Today",
-        time: rawTime || "10:00 AM",
-        duration: d.duration || d.service?.duration || 45,
-        price: parseFloat(d.price || d.service?.price || d.total_amount || 0),
-        status: (d.status || "pending").toLowerCase(),
-        payment_method: d.payment_method || "pay_at_venue",
-        payment_status:
-          d.payment_status ||
-          (d.status === "completed" ? "paid" : "due_on_arrival"),
-        location: d.organization?.location || "Lagos, Nigeria",
-        phone: d.organization?.phone || "+234 812 345 6789",
-        image: d.organization?.image || d.organization?.avatar_url || null,
-      });
-      setNewDate(rawDate);
-      setNewTime(normalizeTimeForInput(rawTime));
+      const mapped = mapAppointment(res.data);
+      setApt(mapped);
+      setNewDate(mapped.date || new Date().toISOString().split("T")[0]);
     } catch (err) {
       console.error("Failed to load appointment:", err);
       setError("Could not retrieve appointment details from server.");
@@ -119,37 +101,47 @@ export default function AppointmentDetail() {
     fetchDetail();
   }, [fetchDetail]);
 
-  const isWithinTwoHours = () => {
-    if (!apt?.date || !apt?.time) return false;
-    try {
-      const normalizedTime = normalizeTimeForInput(apt.time) || apt.time;
-      const apptDateTime = new Date(`${apt.date} ${normalizedTime}`);
-      if (isNaN(apptDateTime.getTime())) return false;
+  useEffect(() => {
+    if (!showReschedule || !apt?.serviceId || !newDate) return;
+    let active = true;
+    setLoadingSlots(true);
+    setSelectedSlotStart("");
+    const workerParam = apt.workerId ? `&worker=${apt.workerId}` : "";
+    api
+      .get(
+        `/api/v1/services/${apt.serviceId}/availability/?date=${newDate}${workerParam}`,
+      )
+      .then((res) => {
+        if (active) {
+          setRescheduleSlots(
+            Array.isArray(res.data?.slots) ? res.data.slots : [],
+          );
+        }
+      })
+      .catch(() => {
+        if (active) setRescheduleSlots([]);
+      })
+      .finally(() => {
+        if (active) setLoadingSlots(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showReschedule, apt?.serviceId, apt?.workerId, newDate]);
 
-      const diffHours =
-        (apptDateTime.getTime() - Date.now()) / (1000 * 60 * 60);
-      return diffHours < 2;
-    } catch {
-      return false;
-    }
+  const isPastCancelDeadline = () => {
+    if (!apt?.cancel_deadline) return false;
+    return Date.now() > new Date(apt.cancel_deadline).getTime();
   };
 
   const handleCancelConfirm = async () => {
-    if (isWithinTwoHours()) {
-      setShowCancelModal(false);
-      setFeedback({
-        type: "error",
-        message:
-          "Cancellation is not permitted within 2 hours of your scheduled appointment time. Please call the venue directly.",
-      });
-      return;
-    }
-
     setActionLoading(true);
     setFeedback(null);
     try {
-      await api.patch(`/api/v1/appointments/${id}/`, { status: "cancelled" });
-      setApt((prev) => ({ ...prev, status: "cancelled" }));
+      const { data } = await api.post(`/api/v1/appointments/${id}/cancel/`, {
+        reason: "Cancelled by customer",
+      });
+      setApt(mapAppointment(data));
       setShowCancelModal(false);
       setFeedback({
         type: "success",
@@ -161,8 +153,9 @@ export default function AppointmentDetail() {
       setFeedback({
         type: "error",
         message:
+          err.response?.data?.error?.message ||
           err.response?.data?.detail ||
-          "Appointments cannot be cancelled within 2 hours of the scheduled start time.",
+          "Appointments cannot be cancelled within the deadline window.",
       });
     } finally {
       setActionLoading(false);
@@ -171,24 +164,21 @@ export default function AppointmentDetail() {
 
   const handleReschedule = async (e) => {
     e.preventDefault();
-    if (!newDate || !newTime) return;
+    if (!selectedSlotStart) return;
 
     setActionLoading(true);
     setRescheduleError(null);
     setFeedback(null);
 
     try {
-      await api.patch(`/api/v1/appointments/${id}/`, {
-        date: newDate,
-        time: newTime,
-        status: "confirmed",
-      });
-      setApt((prev) => ({
-        ...prev,
-        date: newDate,
-        time: newTime,
-        status: "confirmed",
-      }));
+      const { data } = await api.post(
+        `/api/v1/appointments/${id}/reschedule/`,
+        {
+          start_at: selectedSlotStart,
+          reason: "Rescheduled by customer",
+        },
+      );
+      setApt(mapAppointment(data));
       setShowReschedule(false);
       setFeedback({
         type: "success",
@@ -197,9 +187,9 @@ export default function AppointmentDetail() {
     } catch (err) {
       console.error("Reschedule failed:", err);
       const conflictMsg =
-        err.response?.data?.time?.[0] ||
+        err.response?.data?.error?.message ||
         err.response?.data?.detail ||
-        "This specialist is already booked for this slot. Please select another time.";
+        "That time is not available. Please select another slot.";
       setRescheduleError(conflictMsg);
     } finally {
       setActionLoading(false);
@@ -252,9 +242,10 @@ export default function AppointmentDetail() {
     );
   }
 
-  const isCancelled = apt.status === "cancelled";
+  const isCancelled = ["cancelled", "rejected", "no_show"].includes(apt.status);
   const isCompleted = apt.status === "completed";
-  const lockedWithinTwoHours = isWithinTwoHours();
+  const lockedWithinDeadline = isPastCancelDeadline();
+  const canModify = !isCancelled && !isCompleted;
 
   const statusStyles = isCancelled
     ? "bg-rose-50 text-rose-700 border-rose-200"
@@ -273,7 +264,6 @@ export default function AppointmentDetail() {
       <RoleNavbar />
 
       <main className="lg:ml-64 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
-        {/* Top Bar */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <button
             type="button"
@@ -285,7 +275,6 @@ export default function AppointmentDetail() {
           </button>
 
           <div className="flex items-center gap-2.5 bg-white border border-slate-200 rounded-2xl px-3.5 py-2 shadow-sm">
-            <img src="/queless.png" alt="QueueLess" className="h-4 w-auto" />
             <p className="text-xs text-slate-400 font-semibold">Booking Ref</p>
             <p className="font-mono text-xs font-bold text-slate-800">
               #{String(apt.id).slice(0, 8)}
@@ -293,7 +282,6 @@ export default function AppointmentDetail() {
           </div>
         </div>
 
-        {/* Action Feedback Banner */}
         <AnimatePresence>
           {feedback && (
             <motion.div
@@ -329,9 +317,7 @@ export default function AppointmentDetail() {
           )}
         </AnimatePresence>
 
-        {/* Main 2-Column Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-          {/* LEFT 2 COLUMNS */}
           <motion.div
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
@@ -339,7 +325,6 @@ export default function AppointmentDetail() {
             className="lg:col-span-2 space-y-6"
           >
             <div className="rounded-3xl border border-slate-200 bg-white shadow-sm overflow-hidden">
-              {/* Venue Cover Banner */}
               <div className="relative h-44 sm:h-52 w-full bg-[#102A43] overflow-hidden">
                 <img
                   src={apt.image || FALLBACK_VENUE_IMAGE}
@@ -351,7 +336,7 @@ export default function AppointmentDetail() {
                 <div className="absolute top-4 right-4 flex items-center gap-2 rounded-full bg-white/95 backdrop-blur-sm px-3.5 py-1.5 shadow-sm">
                   <div className={`w-2 h-2 rounded-full ${statusDot}`} />
                   <p className="text-[11px] font-bold uppercase tracking-wider text-slate-800">
-                    {apt.status}
+                    {apt.status.replace("_", " ")}
                   </p>
                 </div>
 
@@ -381,7 +366,6 @@ export default function AppointmentDetail() {
                 </div>
               </div>
 
-              {/* 3 Metric Specs */}
               <div className="p-6 space-y-5">
                 <div className="flex items-center justify-between">
                   <p className="text-sm font-black text-slate-900">
@@ -391,7 +375,7 @@ export default function AppointmentDetail() {
                     className={`inline-flex items-center gap-2 px-3 py-1 rounded-full border text-[11px] font-bold uppercase tracking-wider ${statusStyles}`}
                   >
                     <div className={`w-1.5 h-1.5 rounded-full ${statusDot}`} />
-                    <p>{apt.status}</p>
+                    <p>{apt.status.replace("_", " ")}</p>
                   </div>
                 </div>
 
@@ -429,7 +413,6 @@ export default function AppointmentDetail() {
               </div>
             </div>
 
-            {/* Policy Card */}
             <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm flex items-start gap-4">
               <div className="w-10 h-10 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center shrink-0">
                 <ShieldCheck size={20} />
@@ -447,24 +430,17 @@ export default function AppointmentDetail() {
             </div>
           </motion.div>
 
-          {/* RIGHT COLUMN */}
           <motion.div
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.35, delay: 0.05 }}
             className="space-y-6 lg:sticky lg:top-8"
           >
-            {/* Payment & Actions Card */}
             <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <h3 className="text-sm font-black text-slate-900">
                   Payment Summary
                 </h3>
-                <img
-                  src="/queless.png"
-                  alt="QueueLess"
-                  className="h-5 w-auto"
-                />
               </div>
 
               <div className="space-y-3.5 text-xs">
@@ -497,15 +473,16 @@ export default function AppointmentDetail() {
                 </div>
               </div>
 
-              {!isCancelled && !isCompleted && (
+              {canModify && (
                 <div className="space-y-2.5 pt-4 border-t border-slate-100">
                   <button
                     type="button"
+                    disabled={lockedWithinDeadline}
                     onClick={() => {
                       setRescheduleError(null);
                       setShowReschedule(true);
                     }}
-                    className="w-full py-3 px-4 rounded-xl text-xs font-bold border border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-teal-300 transition flex items-center justify-center gap-2"
+                    className="w-full py-3 px-4 rounded-xl text-xs font-bold border border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-teal-300 disabled:opacity-50 transition flex items-center justify-center gap-2"
                   >
                     <Calendar size={15} className="text-teal-600" />
                     Reschedule Appointment
@@ -513,22 +490,17 @@ export default function AppointmentDetail() {
 
                   <button
                     type="button"
-                    disabled={actionLoading || lockedWithinTwoHours}
+                    disabled={actionLoading || lockedWithinDeadline}
                     onClick={() => setShowCancelModal(true)}
                     className={`w-full py-3 px-4 rounded-xl text-xs font-bold transition ${
-                      lockedWithinTwoHours
+                      lockedWithinDeadline
                         ? "bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200"
                         : "bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200"
                     }`}
-                    title={
-                      lockedWithinTwoHours
-                        ? "Cancellations locked within 2 hours of appointment"
-                        : "Cancel Reservation"
-                    }
                   >
                     {actionLoading
                       ? "Cancelling..."
-                      : lockedWithinTwoHours
+                      : lockedWithinDeadline
                         ? "Cancellation Locked (< 2 Hours)"
                         : "Cancel Reservation (Free)"}
                   </button>
@@ -536,7 +508,6 @@ export default function AppointmentDetail() {
               )}
             </div>
 
-            {/* Contact Card */}
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm flex items-center justify-between gap-4 text-xs">
               <div className="space-y-0.5 min-w-0">
                 <p className="font-bold text-slate-900 truncate">{apt.org}</p>
@@ -567,7 +538,7 @@ export default function AppointmentDetail() {
               initial={{ opacity: 0, scale: 0.96, y: 12 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.96, y: 12 }}
-              className="rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl space-y-5 max-w-md w-full"
+              className="rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl space-y-5 max-w-lg w-full max-h-[90vh] overflow-y-auto"
             >
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <div className="flex items-center gap-2">
@@ -604,6 +575,7 @@ export default function AppointmentDetail() {
                   <input
                     type="date"
                     required
+                    min={new Date().toISOString().split("T")[0]}
                     value={newDate}
                     onChange={(e) => setNewDate(e.target.value)}
                     className="input"
@@ -611,19 +583,38 @@ export default function AppointmentDetail() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Select New Time
+                  <label className="block text-xs font-bold text-slate-700 mb-2">
+                    Available Slots on {newDate}
                   </label>
-                  <input
-                    type="time"
-                    required
-                    value={newTime}
-                    onChange={(e) => setNewTime(e.target.value)}
-                    className="input"
-                  />
-                  <p className="text-[11px] text-slate-400 mt-1.5">
-                    Our system verifies specialist availability instantly.
-                  </p>
+                  {loadingSlots ? (
+                    <p className="text-xs text-slate-400 py-4 text-center">
+                      Loading open slots...
+                    </p>
+                  ) : rescheduleSlots.length > 0 ? (
+                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-48 overflow-y-auto">
+                      {rescheduleSlots.map((slot) => {
+                        const active = selectedSlotStart === slot.start;
+                        return (
+                          <button
+                            key={slot.start}
+                            type="button"
+                            onClick={() => setSelectedSlotStart(slot.start)}
+                            className={`p-2.5 rounded-xl text-xs font-bold border transition ${
+                              active
+                                ? "bg-teal-600 text-white border-teal-600"
+                                : "bg-white border-slate-200 text-slate-700 hover:border-teal-400"
+                            }`}
+                          >
+                            {formatSlotTime(slot.start)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-500 py-4 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                      No open slots available on {newDate}.
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
@@ -636,10 +627,10 @@ export default function AppointmentDetail() {
                   </button>
                   <button
                     type="submit"
-                    disabled={actionLoading}
-                    className="btn-primary px-5 py-2.5 rounded-xl text-xs font-bold"
+                    disabled={actionLoading || !selectedSlotStart}
+                    className="btn-primary px-5 py-2.5 rounded-xl text-xs font-bold disabled:opacity-50"
                   >
-                    {actionLoading ? "Verifying..." : "Confirm New Time"}
+                    {actionLoading ? "Updating..." : "Confirm New Time"}
                   </button>
                 </div>
               </form>
@@ -648,7 +639,7 @@ export default function AppointmentDetail() {
         )}
       </AnimatePresence>
 
-      {/* Cancel Confirmation Modal */}
+      {/* Cancel Modal */}
       <AnimatePresence>
         {showCancelModal && (
           <motion.div
@@ -673,8 +664,7 @@ export default function AppointmentDetail() {
                   </h3>
                   <p className="text-xs text-slate-500 leading-relaxed">
                     Are you sure you want to cancel this reservation with{" "}
-                    {apt.org}? Free cancellation applies since it is more than 2
-                    hours away.
+                    {apt.org}?
                   </p>
                 </div>
               </div>

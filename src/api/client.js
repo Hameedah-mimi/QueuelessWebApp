@@ -9,6 +9,7 @@ const BASE_URL = rawBaseUrl.replace(/\/+$/, "");
 
 const api = axios.create({
   baseURL: BASE_URL,
+  timeout: 15000, // Never hang indefinitely on sleeping/offline servers
   headers: { "Content-Type": "application/json" },
 });
 
@@ -17,9 +18,13 @@ api.interceptors.request.use(async (config) => {
     delete config.headers["Content-Type"];
   }
   if (auth?.currentUser) {
-    const token = await auth.currentUser.getIdToken();
-    config.headers = config.headers || {};
-    config.headers.Authorization = `Bearer ${token}`;
+    try {
+      const token = await auth.currentUser.getIdToken();
+      config.headers = config.headers || {};
+      config.headers.Authorization = `Bearer ${token}`;
+    } catch {
+      // Proceed without token if token fetch fails
+    }
   }
   return config;
 });

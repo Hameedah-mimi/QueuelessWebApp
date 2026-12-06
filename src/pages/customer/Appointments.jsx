@@ -20,6 +20,8 @@ import {
 const FALLBACK_VENUE_IMAGE =
   "https://images.unsplash.com/photo-1521791136064-7986c2920216?auto=format&fit=crop&w=1200&q=80";
 
+const CLOSED_STATUSES = new Set(["cancelled", "rejected", "no_show"]);
+
 export default function Appointments() {
   const [appointments, setAppointments] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -27,6 +29,7 @@ export default function Appointments() {
   const [tab, setTab] = useState("Upcoming");
   const [search, setSearch] = useState("");
   const [error, setError] = useState(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const formatNaira = (amt) =>
     new Intl.NumberFormat("en-NG", {
@@ -41,38 +44,79 @@ export default function Appointments() {
     setError(null);
 
     try {
-      const res = await api.get("/api/v1/appointments/");
+      const res = await api.get("/api/v1/appointments/", {
+        params: { scope: "personal" },
+      });
       const raw = Array.isArray(res.data) ? res.data : res.data?.results || [];
 
-      const parsed = raw.map((item) => ({
-        id: item.id,
-        service:
-          item.service_name ||
-          item.service?.name ||
-          item.service ||
-          "Appointment",
-        org:
-          item.organization_name ||
-          item.organization?.name ||
-          item.org ||
-          "Service Center",
-        worker:
-          item.worker_name || item.worker?.full_name || "Assigned Specialist",
-        date: item.date || item.scheduled_date || "Scheduled Date",
-        time: item.time || item.scheduled_time || "Scheduled Time",
-        duration: item.duration || item.service?.duration || 45,
-        price: parseFloat(
-          item.price || item.service?.price || item.total_amount || 0,
-        ),
-        status: (item.status || "pending").toLowerCase(),
-        image:
-          item.organization?.image ||
-          item.organization?.avatar_url ||
-          item.image ||
-          null,
-      }));
+      const parsed = raw.map((item) => {
+        const startRaw = item.start_at || item.scheduled_at;
+        const startDate = startRaw ? new Date(startRaw) : null;
+        const duration =
+          item.duration_minutes ||
+          item.duration ||
+          item.service?.duration ||
+          45;
+        const endRaw = item.end_at;
+        const endMs = endRaw
+          ? new Date(endRaw).getTime()
+          : startDate && !Number.isNaN(startDate.getTime())
+            ? startDate.getTime() + duration * 60000
+            : null;
+
+        const formattedDate =
+          item.date ||
+          item.scheduled_date ||
+          (startDate && !Number.isNaN(startDate.getTime())
+            ? startDate.toLocaleDateString("en-NG", {
+                weekday: "short",
+                day: "numeric",
+                month: "short",
+              })
+            : "Scheduled Date");
+
+        const formattedTime =
+          item.time ||
+          item.scheduled_time ||
+          (startDate && !Number.isNaN(startDate.getTime())
+            ? startDate.toLocaleTimeString("en-NG", {
+                hour: "numeric",
+                minute: "2-digit",
+              })
+            : "Scheduled Time");
+
+        return {
+          id: item.id,
+          service:
+            item.service_name ||
+            item.service?.name ||
+            item.service ||
+            "Appointment",
+          org:
+            item.organization_name ||
+            item.organization?.name ||
+            item.org ||
+            "Service Center",
+          worker:
+            item.worker_name || item.worker?.full_name || "Assigned Specialist",
+          date: formattedDate,
+          time: formattedTime,
+          endMs,
+          duration,
+          price: parseFloat(
+            item.price || item.service?.price || item.total_amount || 0,
+          ),
+          status: (item.status || "pending").toLowerCase(),
+          image:
+            item.organization?.image ||
+            item.organization?.avatar_url ||
+            item.image ||
+            null,
+        };
+      });
 
       setAppointments(parsed);
+      setNowMs(Date.now());
     } catch (err) {
       console.error("Failed to load customer appointments:", err);
       setError("Could not retrieve appointments from server.");
@@ -84,19 +128,24 @@ export default function Appointments() {
 
   useEffect(() => {
     fetchAppointments();
+    const clock = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(clock);
   }, [fetchAppointments]);
 
-  const upcomingList = appointments.filter(
-    (a) => a.status !== "completed" && a.status !== "cancelled",
-  );
-  const completedList = appointments.filter((a) => a.status === "completed");
-  const cancelledList = appointments.filter((a) => a.status === "cancelled");
+  const isClosed = (a) => CLOSED_STATUSES.has(a.status);
+  const isPast = (a) =>
+    !isClosed(a) &&
+    (a.status === "completed" || (a.endMs !== null && a.endMs <= nowMs));
+
+  const upcomingList = appointments.filter((a) => !isClosed(a) && !isPast(a));
+  const pastList = appointments.filter(isPast);
+  const cancelledList = appointments.filter(isClosed);
 
   const tabList =
     tab === "Upcoming"
       ? upcomingList
       : tab === "Past"
-        ? completedList
+        ? pastList
         : cancelledList;
 
   const query = search.trim().toLowerCase();
@@ -109,7 +158,7 @@ export default function Appointments() {
 
   const tabs = [
     { id: "Upcoming", label: "Upcoming", count: upcomingList.length },
-    { id: "Past", label: "Completed", count: completedList.length },
+    { id: "Past", label: "Past", count: pastList.length },
     { id: "Cancelled", label: "Cancelled", count: cancelledList.length },
   ];
 
@@ -118,7 +167,6 @@ export default function Appointments() {
       <RoleNavbar />
 
       <main className="lg:ml-64 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
-        {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
             <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
@@ -153,7 +201,6 @@ export default function Appointments() {
           </div>
         </div>
 
-        {/* Error Alert */}
         {error && (
           <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold flex items-center gap-2.5">
             <AlertCircle size={16} className="text-amber-600 shrink-0" />
@@ -161,7 +208,6 @@ export default function Appointments() {
           </div>
         )}
 
-        {/* 3 Metric Summary Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <motion.div
             initial={{ opacity: 0, y: 10 }}
@@ -221,7 +267,6 @@ export default function Appointments() {
           </motion.div>
         </div>
 
-        {/* Search & Tabs */}
         <div className="rounded-2xl p-3 border border-slate-200 shadow-sm flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 bg-white">
           <div className="flex bg-slate-100 p-1 rounded-xl overflow-x-auto">
             {tabs.map((t) => (
@@ -264,7 +309,6 @@ export default function Appointments() {
           </div>
         </div>
 
-        {/* Appointments Grid */}
         {loading ? (
           <div className="py-16 flex flex-col items-center justify-center gap-4">
             <img
@@ -279,16 +323,22 @@ export default function Appointments() {
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {filteredList.map((apt, index) => {
-              const isCompleted = apt.status === "completed";
-              const isCancelled = apt.status === "cancelled";
+              const expiredUnfinished =
+                apt.status !== "completed" &&
+                !isClosed(apt) &&
+                apt.endMs !== null &&
+                apt.endMs <= nowMs;
+              const displayStatus = expiredUnfinished ? "ended" : apt.status;
+              const isDone = apt.status === "completed" || expiredUnfinished;
+              const isCancelled = isClosed(apt);
 
-              const statusPill = isCompleted
+              const statusPill = isDone
                 ? "bg-emerald-50 text-emerald-700"
                 : isCancelled
                   ? "bg-rose-50 text-rose-700"
                   : "bg-teal-50 text-teal-700";
 
-              const statusDot = isCompleted
+              const statusDot = isDone
                 ? "bg-emerald-500"
                 : isCancelled
                   ? "bg-rose-500"
@@ -306,7 +356,6 @@ export default function Appointments() {
                   className="rounded-3xl border border-slate-200 overflow-hidden flex flex-col justify-between hover:shadow-md hover:border-teal-300 transition bg-white group"
                 >
                   <div>
-                    {/* Venue Cover */}
                     <div className="relative h-32 w-full bg-[#102A43] overflow-hidden">
                       <img
                         src={apt.image || FALLBACK_VENUE_IMAGE}
@@ -317,7 +366,7 @@ export default function Appointments() {
 
                       <div
                         className={`absolute top-3 right-3 inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-full capitalize shadow-sm bg-white/95 backdrop-blur-sm ${
-                          isCompleted
+                          isDone
                             ? "text-emerald-700"
                             : isCancelled
                               ? "text-rose-700"
@@ -327,7 +376,7 @@ export default function Appointments() {
                         <div
                           className={`w-1.5 h-1.5 rounded-full ${statusDot}`}
                         />
-                        <p>{apt.status}</p>
+                        <p>{displayStatus}</p>
                       </div>
 
                       <div className="absolute bottom-3 left-4 right-4">
@@ -337,7 +386,6 @@ export default function Appointments() {
                       </div>
                     </div>
 
-                    {/* Card Body */}
                     <div className="p-5 space-y-4">
                       <div className="flex items-start justify-between gap-2">
                         <h3 className="text-lg font-black text-slate-900 leading-snug">
@@ -349,7 +397,7 @@ export default function Appointments() {
                           <div
                             className={`w-1.5 h-1.5 rounded-full ${statusDot}`}
                           />
-                          <p>{apt.status}</p>
+                          <p>{displayStatus}</p>
                         </div>
                       </div>
 
@@ -381,7 +429,6 @@ export default function Appointments() {
                     </div>
                   </div>
 
-                  {/* Card Footer */}
                   <div className="px-5 py-4 border-t border-slate-100 flex items-center justify-between bg-slate-50/50">
                     <div>
                       <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">

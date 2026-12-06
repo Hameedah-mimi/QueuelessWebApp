@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import RoleNavbar from "../../components/layout/RoleNavbar";
+import { useAuth } from "../../context/AuthContext";
 import api from "../../api/client";
 import {
   Users,
@@ -9,32 +10,42 @@ import {
   XCircle,
   AlertCircle,
   RefreshCw,
-  Mail,
-  Phone,
   Trash2,
   X,
   UserPlus,
   ShieldCheck,
   Search,
+  Briefcase,
 } from "lucide-react";
 
 export default function OrgStaff() {
+  const { user } = useAuth();
+  const [orgId, setOrgId] = useState(user?.organizations?.[0]?.id || null);
   const [staff, setStaff] = useState([]);
+  const [services, setServices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [feedback, setFeedback] = useState(null);
   const [search, setSearch] = useState("");
 
+  // Add Teammate Modal + User Discovery
   const [showAddModal, setShowAddModal] = useState(false);
+  const [userQuery, setUserQuery] = useState("");
+  const [discoveredUsers, setDiscoveredUsers] = useState([]);
+  const [searchingUsers, setSearchingUsers] = useState(false);
+  const [selectedUser, setSelectedUser] = useState(null);
+
   const [removeTarget, setRemoveTarget] = useState(null);
   const [removing, setRemoving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [modalError, setModalError] = useState(null);
+
   const [form, setForm] = useState({
-    full_name: "",
-    email: "",
-    phone: "",
-    title: "Senior Specialist",
+    name: "",
+    role_title: "Specialist",
+    user_email: "",
+    service_ids: [],
   });
 
   const fetchStaff = useCallback(async (isSilent = false) => {
@@ -43,9 +54,34 @@ export default function OrgStaff() {
     setError(null);
 
     try {
-      const res = await api.get("/api/v1/auth/users/?role=worker");
-      const raw = Array.isArray(res.data) ? res.data : res.data?.results || [];
-      setStaff(raw);
+      const [orgRes, wrkRes, svcRes] = await Promise.allSettled([
+        api.get("/api/v1/manage/organizations/"),
+        api.get("/api/v1/manage/workers/"),
+        api.get("/api/v1/manage/services/"),
+      ]);
+
+      if (orgRes.status === "fulfilled") {
+        const orgList = Array.isArray(orgRes.value.data)
+          ? orgRes.value.data
+          : orgRes.value.data?.results || [];
+        if (orgList.length > 0) setOrgId(orgList[0].id);
+      }
+
+      if (wrkRes.status === "fulfilled") {
+        const raw = Array.isArray(wrkRes.value.data)
+          ? wrkRes.value.data
+          : wrkRes.value.data?.results || [];
+        setStaff(raw);
+      } else {
+        throw new Error("Failed to fetch workers");
+      }
+
+      if (svcRes.status === "fulfilled") {
+        const svcList = Array.isArray(svcRes.value.data)
+          ? svcRes.value.data
+          : svcRes.value.data?.results || [];
+        setServices(svcList);
+      }
     } catch (err) {
       console.warn("Failed to fetch staff from API:", err);
       setError("Could not retrieve specialist directory from backend.");
@@ -59,55 +95,123 @@ export default function OrgStaff() {
     fetchStaff();
   }, [fetchStaff]);
 
+  // Discover existing QueueLess users as owner types
+  useEffect(() => {
+    if (!showAddModal) return;
+    const q = userQuery.trim();
+    if (q.length < 2) {
+      setDiscoveredUsers([]);
+      return;
+    }
+
+    const timer = setTimeout(async () => {
+      setSearchingUsers(true);
+      try {
+        const { data } = await api.get(
+          `/api/v1/auth/users/search/?q=${encodeURIComponent(q)}`,
+        );
+        setDiscoveredUsers(Array.isArray(data) ? data : []);
+      } catch {
+        setDiscoveredUsers([]);
+      } finally {
+        setSearchingUsers(false);
+      }
+    }, 300);
+
+    return () => clearTimeout(timer);
+  }, [userQuery, showAddModal]);
+
+  const openAddModal = () => {
+    setForm({
+      name: "",
+      role_title: "Specialist",
+      user_email: "",
+      service_ids: services.map((s) => s.id),
+    });
+    setUserQuery("");
+    setDiscoveredUsers([]);
+    setSelectedUser(null);
+    setModalError(null);
+    setShowAddModal(true);
+  };
+
+  const selectDiscoveredUser = (u) => {
+    setSelectedUser(u);
+    setForm((prev) => ({
+      ...prev,
+      name: u.full_name || u.email.split("@")[0],
+      user_email: u.email,
+    }));
+    setUserQuery("");
+    setDiscoveredUsers([]);
+  };
+
+  const toggleServiceId = (id) => {
+    setForm((prev) => {
+      const exists = prev.service_ids.includes(id);
+      return {
+        ...prev,
+        service_ids: exists
+          ? prev.service_ids.filter((sid) => sid !== id)
+          : [...prev.service_ids, id],
+      };
+    });
+  };
+
   const handleAddSpecialist = async (e) => {
     e.preventDefault();
-    if (!form.email || !form.full_name) return;
+    if (!form.name.trim()) return;
+    if (!orgId) {
+      setModalError("Create an organization before adding specialists.");
+      return;
+    }
 
     setSubmitting(true);
+    setModalError(null);
     setFeedback(null);
+
     try {
       const payload = {
-        full_name: form.full_name.trim(),
-        email: form.email.trim(),
-        phone: form.phone.trim(),
-        role: "worker",
-        password: "Password123!",
+        organization: orgId,
+        name: form.name.trim(),
+        role_title: form.role_title.trim() || "Specialist",
+        service_ids: form.service_ids,
+        is_active: true,
       };
+      if (form.user_email.trim()) {
+        payload.user_email = form.user_email.trim();
+      }
+      if (selectedUser?.avatar_url) {
+        payload.photo_url = selectedUser.avatar_url;
+      }
 
-      const res = await api.post("/api/v1/auth/users/", payload);
-      setStaff((prev) => [res.data, ...prev]);
+      const { data } = await api.post("/api/v1/manage/workers/", payload);
+      setStaff((prev) => [data, ...prev]);
       setFeedback({
         type: "success",
-        message: `${form.full_name.trim()} added to your team.`,
-      });
-      setForm({
-        full_name: "",
-        email: "",
-        phone: "",
-        title: "Senior Specialist",
+        message: `${data.name} added to your team.`,
       });
       setShowAddModal(false);
     } catch (err) {
       console.error("Failed to create specialist:", err);
-      const newStaffObj = {
-        id: `wrk-${Date.now()}`,
-        full_name: form.full_name.trim(),
-        email: form.email.trim(),
-        phone: form.phone.trim(),
-        is_available: true,
-      };
-      setStaff((prev) => [newStaffObj, ...prev]);
-      setForm({
-        full_name: "",
-        email: "",
-        phone: "",
-        title: "Senior Specialist",
-      });
-      setShowAddModal(false);
-      setFeedback({
-        type: "success",
-        message: `${newStaffObj.full_name} added to team list.`,
-      });
+      const errData = err.response?.data;
+      let msg =
+        errData?.user_email?.[0] ||
+        errData?.detail ||
+        errData?.error?.message ||
+        "Could not add teammate. Check the details and try again.";
+      if (
+        !errData?.user_email &&
+        !errData?.detail &&
+        !errData?.error?.message &&
+        typeof errData === "object" &&
+        errData !== null
+      ) {
+        msg = Object.entries(errData)
+          .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
+          .join(" | ");
+      }
+      setModalError(msg);
     } finally {
       setSubmitting(false);
     }
@@ -119,40 +223,49 @@ export default function OrgStaff() {
     setFeedback(null);
 
     try {
-      await api.delete(`/api/v1/auth/users/${removeTarget.id}/`);
-    } catch (err) {
-      console.error("Failed to delete specialist:", err);
-    } finally {
+      await api.delete(`/api/v1/manage/workers/${removeTarget.id}/`);
       setStaff((prev) => prev.filter((w) => w.id !== removeTarget.id));
       setFeedback({
         type: "success",
         message: `"${removeTarget.displayName}" removed from your team.`,
       });
       setRemoveTarget(null);
+    } catch (err) {
+      console.error("Failed to delete specialist:", err);
+      setRemoveTarget(null);
+      setFeedback({
+        type: "error",
+        message: "Could not remove specialist from server.",
+      });
+    } finally {
       setRemoving(false);
     }
   };
 
   const toggleAvailability = async (id, currentStatus) => {
     try {
-      await api.patch(`/api/v1/auth/users/${id}/`, {
-        is_available: !currentStatus,
+      await api.patch(`/api/v1/manage/workers/${id}/`, {
+        is_active: !currentStatus,
       });
-    } catch {
-      // Optimistic toggle
+      setStaff((prev) =>
+        prev.map((w) =>
+          w.id === id ? { ...w, is_active: !currentStatus } : w,
+        ),
+      );
+    } catch (err) {
+      console.error("Failed to toggle availability:", err);
+      setFeedback({
+        type: "error",
+        message: "Could not update availability.",
+      });
     }
-    setStaff((prev) =>
-      prev.map((w) =>
-        w.id === id ? { ...w, is_available: !currentStatus } : w,
-      ),
-    );
   };
 
   const query = search.trim().toLowerCase();
   const filteredStaff = staff.filter((w) => {
-    const name = (w.full_name || "").toLowerCase();
-    const email = (w.email || "").toLowerCase();
-    return name.includes(query) || email.includes(query);
+    const name = (w.name || w.full_name || "").toLowerCase();
+    const roleTitle = (w.role_title || "").toLowerCase();
+    return name.includes(query) || roleTitle.includes(query);
   });
 
   return (
@@ -170,8 +283,8 @@ export default function OrgStaff() {
               </h1>
             </div>
             <p className="text-sm text-slate-500">
-              Add team members, manage shift availability, or remove
-              specialists.
+              Discover QueueLess users to add as teammates, assign services, and
+              manage availability.
             </p>
           </div>
 
@@ -191,11 +304,11 @@ export default function OrgStaff() {
 
             <button
               type="button"
-              onClick={() => setShowAddModal(true)}
+              onClick={openAddModal}
               className="btn-primary text-xs px-5 py-2.5 rounded-xl font-bold inline-flex items-center gap-1.5 shadow-sm"
             >
               <Plus size={16} />
-              Add Specialist
+              Add Teammate
             </button>
           </div>
         </div>
@@ -267,7 +380,7 @@ export default function OrgStaff() {
             />
             <input
               type="text"
-              placeholder="Search team by name or email..."
+              placeholder="Search team by name or title..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="input pl-10 py-2 text-xs w-full"
@@ -290,8 +403,8 @@ export default function OrgStaff() {
         ) : filteredStaff.length > 0 ? (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {filteredStaff.map((w, idx) => {
-              const isAvailable = w.is_available !== false;
-              const displayName = w.full_name || w.email || "Specialist";
+              const isActive = w.is_active !== false;
+              const displayName = w.name || w.full_name || "Specialist";
 
               return (
                 <motion.div
@@ -307,21 +420,30 @@ export default function OrgStaff() {
                   <div>
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-start gap-3.5 min-w-0">
-                        <div className="w-12 h-12 rounded-2xl bg-teal-50 text-teal-800 border border-teal-100 font-black flex items-center justify-center text-base shrink-0">
-                          {(displayName[0] || "S").toUpperCase()}
+                        <div className="w-12 h-12 rounded-2xl bg-teal-50 text-teal-800 border border-teal-100 font-black flex items-center justify-center text-base shrink-0 overflow-hidden">
+                          {w.photo_url ? (
+                            <img
+                              src={w.photo_url}
+                              alt={displayName}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            (displayName[0] || "S").toUpperCase()
+                          )}
                         </div>
                         <div className="min-w-0 space-y-1">
                           <h3 className="font-bold text-slate-900 text-base truncate">
                             {displayName}
                           </h3>
                           <div className="text-xs text-slate-500 flex items-center gap-1.5">
-                            <Mail size={12} className="shrink-0" />
-                            <p className="truncate">{w.email}</p>
+                            <Briefcase size={12} className="shrink-0" />
+                            <p className="truncate">
+                              {w.role_title || "Specialist"}
+                            </p>
                           </div>
-                          {w.phone && (
-                            <div className="text-xs text-slate-500 flex items-center gap-1.5">
-                              <Phone size={12} className="shrink-0" />
-                              <p>{w.phone}</p>
+                          {w.user && (
+                            <div className="text-[11px] font-bold text-teal-700">
+                              <p>Linked QueueLess Account</p>
                             </div>
                           )}
                         </div>
@@ -344,19 +466,17 @@ export default function OrgStaff() {
                       <p className="text-slate-500">Live Status</p>
                       <div
                         className={`inline-flex items-center gap-1.5 font-bold px-2.5 py-0.5 rounded-full text-[11px] ${
-                          isAvailable
+                          isActive
                             ? "bg-emerald-50 text-emerald-700"
                             : "bg-slate-100 text-slate-500"
                         }`}
                       >
                         <div
                           className={`w-1.5 h-1.5 rounded-full ${
-                            isAvailable ? "bg-emerald-500" : "bg-slate-400"
+                            isActive ? "bg-emerald-500" : "bg-slate-400"
                           }`}
                         />
-                        <p>
-                          {isAvailable ? "Active on Shift" : "Marked On Break"}
-                        </p>
+                        <p>{isActive ? "Active & Bookable" : "On Break"}</p>
                       </div>
                     </div>
                   </div>
@@ -364,14 +484,14 @@ export default function OrgStaff() {
                   <div className="pt-4 mt-4 border-t border-slate-100">
                     <button
                       type="button"
-                      onClick={() => toggleAvailability(w.id, isAvailable)}
+                      onClick={() => toggleAvailability(w.id, isActive)}
                       className={`w-full py-2.5 rounded-xl text-xs font-bold transition border ${
-                        isAvailable
+                        isActive
                           ? "border-slate-200 text-slate-700 hover:bg-slate-50"
                           : "border-emerald-500 text-emerald-700 bg-emerald-50"
                       }`}
                     >
-                      {isAvailable
+                      {isActive
                         ? "Toggle Shift: Mark On Break"
                         : "Toggle Shift: Set Available"}
                     </button>
@@ -396,24 +516,24 @@ export default function OrgStaff() {
               <p className="text-xs text-slate-500 max-w-sm mx-auto">
                 {search
                   ? "Try clearing your search filter."
-                  : "Click Add Specialist above to onboard your team."}
+                  : "Click Add Teammate above to discover users and build your team."}
               </p>
             </div>
             {!search && (
               <button
                 type="button"
-                onClick={() => setShowAddModal(true)}
+                onClick={openAddModal}
                 className="btn-primary text-xs px-5 py-2.5 rounded-xl font-bold inline-flex items-center gap-1.5"
               >
                 <Plus size={15} />
-                Add Specialist
+                Add Teammate
               </button>
             )}
           </div>
         )}
       </main>
 
-      {/* Add Specialist Modal */}
+      {/* Add Teammate Modal with User Discovery */}
       <AnimatePresence>
         {showAddModal && (
           <motion.div
@@ -426,13 +546,13 @@ export default function OrgStaff() {
               initial={{ opacity: 0, scale: 0.96, y: 12 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.96, y: 12 }}
-              className="rounded-3xl p-6 border border-slate-200 bg-white shadow-2xl space-y-5 max-w-md w-full"
+              className="rounded-3xl p-6 border border-slate-200 bg-white shadow-2xl space-y-5 max-w-lg w-full max-h-[90vh] overflow-y-auto"
             >
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <div className="flex items-center gap-2">
                   <UserPlus size={17} className="text-teal-600" />
                   <h3 className="font-black text-slate-900 text-sm">
-                    Onboard New Specialist
+                    Add Teammate or Specialist
                   </h3>
                 </div>
                 <button
@@ -445,18 +565,92 @@ export default function OrgStaff() {
                 </button>
               </div>
 
+              {modalError && (
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-start gap-2">
+                  <AlertCircle
+                    size={15}
+                    className="text-rose-600 shrink-0 mt-0.5"
+                  />
+                  <p>{modalError}</p>
+                </div>
+              )}
+
+              {/* Discover QueueLess Users */}
+              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+                <p className="text-xs font-bold text-slate-800">
+                  Find Existing QueueLess User
+                </p>
+                <div className="relative">
+                  <Search
+                    size={15}
+                    className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
+                  />
+                  <input
+                    type="text"
+                    value={userQuery}
+                    onChange={(e) => setUserQuery(e.target.value)}
+                    placeholder="Search by name or email (min 2 chars)..."
+                    className="input pl-10 py-2 text-xs bg-white"
+                  />
+                </div>
+
+                {searchingUsers && (
+                  <p className="text-[11px] text-slate-400">
+                    Searching QueueLess users...
+                  </p>
+                )}
+
+                {discoveredUsers.length > 0 && (
+                  <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100 max-h-40 overflow-y-auto">
+                    {discoveredUsers.map((u) => (
+                      <button
+                        key={u.id}
+                        type="button"
+                        onClick={() => selectDiscoveredUser(u)}
+                        className="w-full p-3 text-left hover:bg-teal-50/70 transition flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-900 truncate">
+                            {u.full_name || "QueueLess User"}
+                          </p>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            {u.email}
+                          </p>
+                        </div>
+                        <p className="text-[11px] font-bold text-teal-700 shrink-0">
+                          Select
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <form onSubmit={handleAddSpecialist} className="space-y-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Full Name
+                    Display Name
                   </label>
                   <input
                     type="text"
                     required
-                    placeholder="e.g. Sarah Johnson"
-                    value={form.full_name}
+                    placeholder="e.g. Dr. Sarah Johnson"
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    className="input text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    Role Title
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Senior Stylist, General Practitioner"
+                    value={form.role_title}
                     onChange={(e) =>
-                      setForm({ ...form, full_name: e.target.value })
+                      setForm({ ...form, role_title: e.target.value })
                     }
                     className="input text-sm"
                   />
@@ -464,34 +658,44 @@ export default function OrgStaff() {
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Email Address
+                    QueueLess Account Email (Links workspace switch)
                   </label>
                   <input
                     type="email"
-                    required
-                    placeholder="e.g. sarah@business.ng"
-                    value={form.email}
+                    placeholder="e.g. teammate@example.com"
+                    value={form.user_email}
                     onChange={(e) =>
-                      setForm({ ...form, email: e.target.value })
+                      setForm({ ...form, user_email: e.target.value })
                     }
                     className="input text-sm"
                   />
                 </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Phone Number
-                  </label>
-                  <input
-                    type="tel"
-                    placeholder="+234 812 345 6789"
-                    value={form.phone}
-                    onChange={(e) =>
-                      setForm({ ...form, phone: e.target.value })
-                    }
-                    className="input text-sm"
-                  />
-                </div>
+                {services.length > 0 && (
+                  <div className="space-y-2">
+                    <p className="text-xs font-bold text-slate-700">
+                      Assigned Services
+                    </p>
+                    <div className="grid sm:grid-cols-2 gap-2 max-h-32 overflow-y-auto">
+                      {services.map((svc) => (
+                        <label
+                          key={svc.id}
+                          className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 text-xs cursor-pointer hover:bg-slate-50"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={form.service_ids.includes(svc.id)}
+                            onChange={() => toggleServiceId(svc.id)}
+                            className="accent-teal-600"
+                          />
+                          <p className="truncate font-medium text-slate-800">
+                            {svc.name}
+                          </p>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className="pt-2 flex justify-end gap-2.5 border-t border-slate-100">
                   <button

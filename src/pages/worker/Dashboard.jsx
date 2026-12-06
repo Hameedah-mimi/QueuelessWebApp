@@ -21,6 +21,13 @@ import {
 const HERO_IMAGE =
   "https://images.unsplash.com/photo-1521791136064-7986c2920216?auto=format&fit=crop&w=1400&q=85";
 
+const TERMINAL_STATUSES = new Set([
+  "completed",
+  "cancelled",
+  "rejected",
+  "no_show",
+]);
+
 export default function WorkerDashboard() {
   const { user } = useAuth();
 
@@ -59,17 +66,12 @@ export default function WorkerDashboard() {
           item.service?.name ||
           item.service ||
           "Service Session",
-        duration: item.duration || item.service?.duration || 45,
-        price: parseFloat(
-          item.price || item.service?.price || item.total_amount || 0,
-        ),
+        duration: item.duration || item.duration_minutes || 45,
+        price: parseFloat(item.price || item.service?.price || 0),
         status: (item.status || "pending").toLowerCase(),
-        payment_status:
-          item.payment_status ||
-          (item.status === "completed" ? "paid" : "due_on_arrival"),
-        time:
-          item.time || item.scheduled_time || item.start_time || "Scheduled",
-        date: item.date || item.scheduled_date || "Today",
+        allowed_actions: item.allowed_actions || [],
+        time: item.time || "Scheduled",
+        date: item.date || "Today",
       }));
 
       setAppointments(parsed);
@@ -88,49 +90,51 @@ export default function WorkerDashboard() {
     return () => clearInterval(timer);
   }, [loadWorkerData]);
 
-  const performStatusUpdate = async (appointmentId, newStatus) => {
+  const performAction = async (appointmentId, actionName) => {
     setActionLoading(appointmentId);
+    setError(null);
     try {
-      await api.patch(`/api/v1/appointments/${appointmentId}/`, {
-        status: newStatus,
-        payment_status: newStatus === "completed" ? "paid" : "due_on_arrival",
-      });
-      setAppointments((prev) =>
-        prev.map((apt) =>
-          apt.id === appointmentId
-            ? {
-                ...apt,
-                status: newStatus,
-                payment_status:
-                  newStatus === "completed" ? "paid" : "due_on_arrival",
-              }
-            : apt,
-        ),
+      await api.post(
+        `/api/v1/appointments/${appointmentId}/${actionName}/`,
+        {},
       );
       setConfirmCompleteId(null);
+      await loadWorkerData(true);
     } catch (err) {
       console.error("Failed to update status:", err);
-      loadWorkerData(true);
+      setConfirmCompleteId(null);
+      setError(
+        err.response?.data?.error?.message ||
+          err.response?.data?.detail ||
+          "Could not update appointment status.",
+      );
     } finally {
       setActionLoading(null);
     }
   };
 
-  const handleUpdateStatus = (appointmentId, newStatus) => {
-    if (newStatus === "completed") {
+  const handleAction = (appointmentId, actionName) => {
+    if (actionName === "complete") {
       setConfirmCompleteId(appointmentId);
       return;
     }
-    performStatusUpdate(appointmentId, newStatus);
+    performAction(appointmentId, actionName);
   };
 
   const toggleAvailability = async () => {
     const nextState = !isAvailable;
     setIsAvailable(nextState);
     try {
-      await api.patch("/api/v1/auth/me/", { is_available: nextState });
+      const { data } = await api.get("/api/v1/manage/workers/");
+      const list = Array.isArray(data) ? data : data?.results || [];
+      const myWorker = list.find((w) => w.user === user?.id) || list[0];
+      if (myWorker) {
+        await api.patch(`/api/v1/manage/workers/${myWorker.id}/`, {
+          is_active: nextState,
+        });
+      }
     } catch {
-      // Retain optimistic switch
+      // Retain optimistic toggle
     }
   };
 
@@ -145,14 +149,9 @@ export default function WorkerDashboard() {
   );
 
   const activeQueue = appointments.filter(
-    (a) => a.status !== "completed" && a.status !== "cancelled",
+    (a) => !TERMINAL_STATUSES.has(a.status),
   );
-  const nextAppointment = appointments.find(
-    (a) =>
-      a.status === "in_progress" ||
-      a.status === "confirmed" ||
-      a.status === "pending",
-  );
+  const nextAppointment = activeQueue[0] || null;
 
   const displayName =
     user?.full_name ||
@@ -165,7 +164,6 @@ export default function WorkerDashboard() {
       <RoleNavbar />
 
       <main className="lg:ml-64 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
-        {/* Console Banner */}
         <motion.section
           initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
@@ -235,10 +233,6 @@ export default function WorkerDashboard() {
                 </button>
               </div>
             </div>
-
-            <div className="hidden lg:flex items-center justify-center rounded-2xl bg-white/95 px-5 py-4 shadow-md shrink-0">
-              <img src="/queless.png" alt="QueueLess" className="h-9 w-auto" />
-            </div>
           </div>
         </motion.section>
 
@@ -249,7 +243,6 @@ export default function WorkerDashboard() {
           </div>
         )}
 
-        {/* 3 Real KPI Metrics */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="rounded-2xl p-6 border border-slate-200 bg-white shadow-sm flex items-center justify-between gap-4">
             <div>
@@ -301,7 +294,6 @@ export default function WorkerDashboard() {
           </div>
         </div>
 
-        {/* 2-Column Split */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
           <div className="lg:col-span-2">
             <div className="rounded-3xl p-6 sm:p-7 border border-slate-200 bg-white shadow-sm space-y-5">
@@ -333,7 +325,13 @@ export default function WorkerDashboard() {
               ) : activeQueue.length > 0 ? (
                 <div className="space-y-4">
                   {activeQueue.map((apt) => {
-                    const inSession = apt.status === "in_progress";
+                    const inSession =
+                      apt.status === "in_service" ||
+                      apt.status === "in_progress";
+                    const canStart = apt.allowed_actions.includes("start");
+                    const canComplete =
+                      apt.allowed_actions.includes("complete");
+                    const canNoShow = apt.allowed_actions.includes("no_show");
 
                     return (
                       <div
@@ -367,7 +365,11 @@ export default function WorkerDashboard() {
                                     : "bg-emerald-50 text-emerald-700"
                                 }`}
                               >
-                                <p>{inSession ? "In Progress" : apt.status}</p>
+                                <p>
+                                  {inSession
+                                    ? "In Progress"
+                                    : apt.status.replace("_", " ")}
+                                </p>
                               </div>
                             </div>
 
@@ -383,7 +385,7 @@ export default function WorkerDashboard() {
                               <div className="flex items-center gap-1">
                                 <Clock size={13} />
                                 <p>
-                                  {apt.time} ({apt.duration}m)
+                                  {apt.date} · {apt.time} ({apt.duration}m)
                                 </p>
                               </div>
                               {apt.customer_phone && (
@@ -401,25 +403,23 @@ export default function WorkerDashboard() {
                         </div>
 
                         <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
-                          {!inSession ? (
+                          {canStart && (
                             <button
                               type="button"
                               disabled={actionLoading === apt.id}
-                              onClick={() =>
-                                handleUpdateStatus(apt.id, "in_progress")
-                              }
+                              onClick={() => handleAction(apt.id, "start")}
                               className="px-4 py-2.5 rounded-xl text-xs font-bold bg-teal-600 hover:bg-teal-700 text-white inline-flex items-center gap-1.5 shadow-sm transition"
                             >
                               <PlayCircle size={15} />
                               Start Session
                             </button>
-                          ) : (
+                          )}
+
+                          {canComplete && (
                             <button
                               type="button"
                               disabled={actionLoading === apt.id}
-                              onClick={() =>
-                                handleUpdateStatus(apt.id, "completed")
-                              }
+                              onClick={() => handleAction(apt.id, "complete")}
                               className="px-4 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white inline-flex items-center gap-1.5 shadow-sm transition"
                             >
                               <CheckCircle2 size={15} />
@@ -427,18 +427,18 @@ export default function WorkerDashboard() {
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            disabled={actionLoading === apt.id}
-                            onClick={() =>
-                              handleUpdateStatus(apt.id, "cancelled")
-                            }
-                            className="p-2.5 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
-                            title="Cancel / No-show"
-                            aria-label="Cancel appointment"
-                          >
-                            <XCircle size={18} />
-                          </button>
+                          {canNoShow && (
+                            <button
+                              type="button"
+                              disabled={actionLoading === apt.id}
+                              onClick={() => handleAction(apt.id, "no-show")}
+                              className="p-2.5 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
+                              title="Mark No-show"
+                              aria-label="Mark no-show"
+                            >
+                              <XCircle size={18} />
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -457,7 +457,6 @@ export default function WorkerDashboard() {
             </div>
           </div>
 
-          {/* Right Column */}
           <div className="space-y-6 lg:sticky lg:top-8">
             <div className="rounded-3xl p-6 border border-teal-200 bg-gradient-to-br from-white via-white to-teal-50/40 shadow-sm space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -492,24 +491,24 @@ export default function WorkerDashboard() {
                     </p>
                   </div>
 
-                  {nextAppointment.status !== "in_progress" ? (
+                  {nextAppointment.allowed_actions.includes("start") && (
                     <button
                       type="button"
                       disabled={actionLoading === nextAppointment.id}
-                      onClick={() =>
-                        handleUpdateStatus(nextAppointment.id, "in_progress")
-                      }
+                      onClick={() => handleAction(nextAppointment.id, "start")}
                       className="w-full py-3 px-4 rounded-xl text-xs font-bold bg-teal-600 hover:bg-teal-700 text-white inline-flex items-center justify-center gap-1.5 shadow-sm transition"
                     >
                       <PlayCircle size={15} />
                       Start Session Now
                     </button>
-                  ) : (
+                  )}
+
+                  {nextAppointment.allowed_actions.includes("complete") && (
                     <button
                       type="button"
                       disabled={actionLoading === nextAppointment.id}
                       onClick={() =>
-                        handleUpdateStatus(nextAppointment.id, "completed")
+                        handleAction(nextAppointment.id, "complete")
                       }
                       className="w-full py-3 px-4 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white inline-flex items-center justify-center gap-1.5 shadow-sm transition"
                     >
@@ -544,7 +543,6 @@ export default function WorkerDashboard() {
         </div>
       </main>
 
-      {/* Complete Payment Confirmation Modal */}
       <AnimatePresence>
         {confirmCompleteId && (
           <motion.div
@@ -596,9 +594,7 @@ export default function WorkerDashboard() {
                 <button
                   type="button"
                   disabled={actionLoading === confirmCompleteId}
-                  onClick={() =>
-                    performStatusUpdate(confirmCompleteId, "completed")
-                  }
+                  onClick={() => performAction(confirmCompleteId, "complete")}
                   className="px-5 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition"
                 >
                   {actionLoading === confirmCompleteId

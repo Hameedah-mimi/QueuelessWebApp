@@ -19,6 +19,7 @@ import {
   Briefcase,
   MessageCircle,
   Flag,
+  ShieldCheck,
   Menu,
   X,
 } from "lucide-react";
@@ -94,46 +95,67 @@ export default function RoleNavbar() {
     ];
   }
 
-  const isStaffOrBusiness =
-    primaryRole !== "customer" ||
+  const isAdmin =
+    primaryRole === "admin" || Boolean(user?.is_staff || user?.is_superuser);
+  const hasOrg =
     (user?.organizations?.length || 0) > 0 ||
     (user?.memberships?.length || 0) > 0;
+  const isWorker = primaryRole === "worker";
 
-  const toggleRoleMode = () => {
-    if (activeRole === "customer") {
-      switchRole(primaryRole === "customer" ? "organization" : primaryRole);
-      navigate(
-        primaryRole === "admin"
-          ? "/admin"
-          : primaryRole === "worker"
-            ? "/worker"
-            : "/organization",
-      );
-    } else {
-      switchRole("customer");
-      navigate("/customer");
-    }
+  const isOrgMode =
+    activeRole === "organization" || activeRole === "org_manager";
+  const isAdminMode = activeRole === "admin";
+  const activeOrg = user?.organizations?.[0];
+
+  const switchTo = (role, path) => {
+    switchRole(role);
+    navigate(path);
     setMobileOpen(false);
   };
+
+  const switchButtons = [];
+  if (isAdmin && !isAdminMode) {
+    switchButtons.push({
+      label: "Switch to Admin",
+      icon: ShieldCheck,
+      onClick: () => switchTo("admin", "/admin"),
+    });
+  }
+  if (hasOrg && !isOrgMode) {
+    switchButtons.push({
+      label: activeOrg?.name
+        ? `Switch to ${activeOrg.name}`
+        : "Switch to Organization",
+      icon: Building2,
+      onClick: () => switchTo("organization", "/organization"),
+    });
+  }
+  if (isWorker && activeRole !== "worker") {
+    switchButtons.push({
+      label: "Switch to Specialist",
+      icon: Briefcase,
+      onClick: () => switchTo("worker", "/worker"),
+    });
+  }
+  if (activeRole !== "customer") {
+    switchButtons.push({
+      label: "Switch to Personal",
+      icon: RefreshCw,
+      onClick: () => switchTo("customer", "/customer"),
+    });
+  }
 
   const checkActive = (to) => {
     if (ROOT_PATHS.has(to)) return location.pathname === to;
     return location.pathname === to || location.pathname.startsWith(`${to}/`);
   };
 
-  const isOrgMode =
-    activeRole === "organization" || activeRole === "org_manager";
-  const activeOrg = user?.organizations?.[0];
   const roleLabel = ROLE_LABELS[activeRole] || "Personal";
-  const workspaceTitle = isOrgMode
-    ? activeOrg?.name || "My Organization"
-    : user?.full_name || "Personal Account";
-  const switchLabel =
-    activeRole === "customer"
-      ? activeOrg?.name
-        ? `Switch to ${activeOrg.name}`
-        : "Switch to Workspace"
-      : "Switch to Personal";
+  const workspaceTitle = isAdminMode
+    ? "Platform Admin"
+    : isOrgMode
+      ? activeOrg?.name || "My Organization"
+      : user?.full_name || "Personal Account";
 
   const avatarSrc = user?.avatar_url || user?.avatar;
   const userInitial = (user?.full_name || user?.email || "U")[0].toUpperCase();
@@ -191,7 +213,7 @@ export default function RoleNavbar() {
                   </button>
                 </div>
 
-                <div className="py-3 border-b border-slate-100 space-y-2.5">
+                <div className="py-3 border-b border-slate-100 space-y-2">
                   <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-3 flex items-center justify-between gap-2">
                     <div className="min-w-0">
                       <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -206,16 +228,20 @@ export default function RoleNavbar() {
                     </div>
                   </div>
 
-                  {isStaffOrBusiness && (
-                    <button
-                      type="button"
-                      onClick={toggleRoleMode}
-                      className="w-full py-2.5 px-3 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-teal-800 flex items-center gap-2 transition"
-                    >
-                      <RefreshCw size={13} className="shrink-0" />
-                      <p className="truncate">{switchLabel}</p>
-                    </button>
-                  )}
+                  {switchButtons.map((btn) => {
+                    const BtnIcon = btn.icon;
+                    return (
+                      <button
+                        key={btn.label}
+                        type="button"
+                        onClick={btn.onClick}
+                        className="w-full py-2.5 px-3 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-teal-800 flex items-center gap-2 transition"
+                      >
+                        <BtnIcon size={13} className="shrink-0" />
+                        <p className="truncate">{btn.label}</p>
+                      </button>
+                    );
+                  })}
                 </div>
 
                 <nav className="py-4 space-y-1">
@@ -264,13 +290,11 @@ export default function RoleNavbar() {
       {/* DESKTOP SIDEBAR */}
       <aside className="w-64 bg-white border-r border-slate-200 flex-col justify-between hidden lg:flex fixed inset-y-0 z-30">
         <div className="flex-1 overflow-y-auto">
-          {/* Clean Brand Row */}
           <div className="px-5 h-16 border-b border-slate-100 flex items-center">
             <Logo className="h-7" to="/" />
           </div>
 
-          {/* Workspace & Role Card */}
-          <div className="p-4 border-b border-slate-100 space-y-2.5">
+          <div className="p-4 border-b border-slate-100 space-y-2">
             <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-3 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-8 h-8 rounded-xl bg-[#102A43] text-teal-300 flex items-center justify-center shrink-0 overflow-hidden">
@@ -280,6 +304,8 @@ export default function RoleNavbar() {
                       alt={activeOrg.name}
                       className="w-full h-full object-cover"
                     />
+                  ) : isAdminMode ? (
+                    <ShieldCheck size={15} />
                   ) : isOrgMode ? (
                     <Building2 size={15} />
                   ) : (
@@ -297,21 +323,24 @@ export default function RoleNavbar() {
               </div>
             </div>
 
-            {isStaffOrBusiness && (
-              <button
-                type="button"
-                onClick={toggleRoleMode}
-                className="w-full py-2.5 px-3 rounded-xl bg-white hover:bg-teal-50 border border-slate-200 hover:border-teal-300 text-xs font-bold text-slate-700 hover:text-teal-800 transition flex items-center justify-between gap-2 shadow-sm"
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <RefreshCw size={13} className="text-teal-600 shrink-0" />
-                  <p className="truncate">{switchLabel}</p>
-                </div>
-              </button>
-            )}
+            {switchButtons.map((btn) => {
+              const BtnIcon = btn.icon;
+              return (
+                <button
+                  key={btn.label}
+                  type="button"
+                  onClick={btn.onClick}
+                  className="w-full py-2.5 px-3 rounded-xl bg-white hover:bg-teal-50 border border-slate-200 hover:border-teal-300 text-xs font-bold text-slate-700 hover:text-teal-800 transition flex items-center justify-between gap-2 shadow-sm"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <BtnIcon size={13} className="text-teal-600 shrink-0" />
+                    <p className="truncate">{btn.label}</p>
+                  </div>
+                </button>
+              );
+            })}
           </div>
 
-          {/* Navigation Links */}
           <nav className="p-4 space-y-1">
             {links.map((item) => {
               const Icon = item.icon;
@@ -335,7 +364,6 @@ export default function RoleNavbar() {
           </nav>
         </div>
 
-        {/* User Footer */}
         <div className="p-4 border-t border-slate-100 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-teal-50 text-teal-800 border border-teal-100 font-bold flex items-center justify-center text-xs shrink-0 overflow-hidden">

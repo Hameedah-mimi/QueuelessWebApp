@@ -43,67 +43,64 @@ export default function OrgDashboard() {
     }).format(amt || 0);
 
   const loadOrgData = useCallback(async (isSilent = false) => {
-    if (!isSilent) setLoading(true);
-    else setRefreshing(true);
+    if (isSilent) setRefreshing(true);
+    else setLoading(true);
     setError(null);
 
     try {
-      const [aptRes, orgRes] = await Promise.allSettled([
-        api.get("/api/v1/appointments/"),
-        api.get("/api/v1/manage/organizations/"),
-      ]);
-
-      if (orgRes.status === "fulfilled") {
-        const orgList = Array.isArray(orgRes.value.data)
-          ? orgRes.value.data
-          : orgRes.value.data?.results || [];
-        if (orgList.length > 0) {
-          setOrg(orgList[0]);
-          updateProfile({ organizations: orgList });
-        }
+      const orgRes = await api.get("/api/v1/manage/organizations/");
+      const orgList = Array.isArray(orgRes.data)
+        ? orgRes.data
+        : orgRes.data?.results || [];
+      const currentOrg = orgList[0] || user?.organizations?.[0] || null;
+      if (orgList.length > 0) {
+        setOrg(currentOrg);
+        updateProfile({ organizations: orgList });
       }
 
-      if (aptRes.status === "fulfilled") {
-        const raw = Array.isArray(aptRes.value.data)
-          ? aptRes.value.data
-          : aptRes.value.data?.results || [];
+      const aptRes = await api.get("/api/v1/appointments/", {
+        params: {
+          scope: "organization",
+          ...(currentOrg?.id ? { organization_id: currentOrg.id } : {}),
+        },
+      });
+      const raw = Array.isArray(aptRes.data)
+        ? aptRes.data
+        : aptRes.data?.results || [];
 
-        const parsed = raw.map((item) => ({
-          id: item.id,
-          customer_name:
-            item.customer_name || item.customer?.full_name || "Walk-in Client",
-          service_name:
-            item.service_name || item.service?.name || "General Service",
-          worker_name:
-            item.worker_name || item.worker?.full_name || "Assigned Specialist",
-          duration: item.duration || item.service?.duration || 0,
-          price: parseFloat(
-            item.price || item.service?.price || item.total_amount || 0,
-          ),
-          status: (item.status || "pending").toLowerCase(),
-          time: item.time || item.scheduled_time || "Scheduled",
-        }));
+      const parsed = raw.map((item) => ({
+        id: item.id,
+        customer_name:
+          item.customer_name || item.customer?.full_name || "Walk-in Client",
+        service_name:
+          item.service_name || item.service?.name || "General Service",
+        worker_name:
+          item.worker_name || item.worker?.full_name || "Assigned Specialist",
+        duration: item.duration || item.service?.duration || 0,
+        price: parseFloat(
+          item.price || item.service?.price || item.total_amount || 0,
+        ),
+        status: (item.status || "pending").toLowerCase(),
+        time: item.time || item.scheduled_time || "Scheduled",
+      }));
 
-        setAppointments(parsed);
+      setAppointments(parsed);
 
-        const completedList = parsed.filter((a) => a.status === "completed");
-        const inQueueList = parsed.filter(
-          (a) => a.status === "pending" || a.status === "in_progress",
-        );
-        const totalRev = completedList.reduce(
-          (sum, a) => sum + (a.price || 0),
-          0,
-        );
+      const completedList = parsed.filter((a) => a.status === "completed");
+      const inQueueList = parsed.filter(
+        (a) => a.status === "pending" || a.status === "in_progress",
+      );
+      const totalRev = completedList.reduce(
+        (sum, a) => sum + (a.price || 0),
+        0,
+      );
 
-        setStats({
-          queueCount: inQueueList.length,
-          totalBookings: parsed.length,
-          completed: completedList.length,
-          revenue: totalRev,
-        });
-      } else {
-        throw new Error("Appointments request failed");
-      }
+      setStats({
+        queueCount: inQueueList.length,
+        totalBookings: parsed.length,
+        completed: completedList.length,
+        revenue: totalRev,
+      });
     } catch (err) {
       console.error("Org dashboard fetch error:", err);
       setError(

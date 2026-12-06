@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
-import { useParams, Link, useNavigate } from "react-router-dom";
+import { useParams, useNavigate, Link } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import RoleNavbar from "../../components/layout/RoleNavbar";
 import api from "../../api/client";
@@ -15,15 +15,26 @@ import {
   Heart,
   Zap,
   CalendarCheck,
+  MessageSquare,
   AlertCircle,
-  MessageCircle,
-  Flag,
   Check,
+  CheckCircle2,
+  XCircle,
   X,
 } from "lucide-react";
 
 const FALLBACK_VENUE_IMAGE =
   "https://images.unsplash.com/photo-1521791136064-7986c2920216?auto=format&fit=crop&w=1500&q=85";
+
+const ACTIVE_QUEUE_STATUSES = new Set([
+  "pending",
+  "confirmed",
+  "rescheduled",
+  "checked_in",
+  "in_queue",
+  "in_service",
+  "in_progress",
+]);
 
 export default function OrgProfile() {
   const { orgId } = useParams();
@@ -34,12 +45,12 @@ export default function OrgProfile() {
   const [queueCount, setQueueCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [actionError, setActionError] = useState(null);
 
   const [activeCategory, setActiveCategory] = useState("All");
   const [liked, setLiked] = useState(false);
   const [copied, setCopied] = useState(false);
   const [chatStarting, setChatStarting] = useState(false);
+  const [feedback, setFeedback] = useState(null);
 
   const formatNaira = (amt) =>
     new Intl.NumberFormat("en-NG", {
@@ -47,34 +58,6 @@ export default function OrgProfile() {
       currency: "NGN",
       maximumFractionDigits: 0,
     }).format(amt || 0);
-
-  const handleStartChat = async () => {
-    setChatStarting(true);
-    setActionError(null);
-    try {
-      await api.post("/api/v1/chat/conversations/start/", {
-        organization_id: orgId,
-      });
-      navigate("/messages");
-    } catch (err) {
-      setActionError(
-        err.response?.data?.detail ||
-          "Unable to start a conversation with this organization.",
-      );
-    } finally {
-      setChatStarting(false);
-    }
-  };
-
-  const handleShare = async () => {
-    try {
-      await navigator.clipboard?.writeText(window.location.href);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setActionError("Could not copy link to clipboard.");
-    }
-  };
 
   const fetchOrgDetails = useCallback(async () => {
     setLoading(true);
@@ -95,15 +78,20 @@ export default function OrgProfile() {
           category: d.category || "Professional Service",
           location: d.location || d.address || "Lagos, Nigeria",
           distance: d.distance || "Near you",
-          rating: parseFloat(d.rating || d.average_rating || 5.0),
-          reviews: parseInt(d.reviews || d.review_count || 0, 10),
+          rating: parseFloat(
+            d.rating_avg ?? d.rating ?? d.average_rating ?? 5.0,
+          ),
+          reviews: parseInt(
+            d.rating_count ?? d.reviews ?? d.review_count ?? 0,
+            10,
+          ),
           description: d.description || "",
           hours:
             d.hours ||
             d.opening_hours ||
             "Monday - Saturday: 9:00 AM - 8:00 PM",
           phone: d.phone || d.contact_phone || "+234 812 345 6789",
-          image: d.image || d.avatar_url || null,
+          image: d.image || d.cover_url || d.logo_url || d.avatar_url || null,
           gallery: d.gallery || [],
           open: d.open !== undefined ? d.open : true,
           closes: d.closes || "8:00 PM",
@@ -123,10 +111,9 @@ export default function OrgProfile() {
         const rawAppts = Array.isArray(apptRes.value.data)
           ? apptRes.value.data
           : apptRes.value.data?.results || [];
-        const waiting = rawAppts.filter((a) => {
-          const s = (a.status || "").toLowerCase();
-          return s === "pending" || s === "in_progress";
-        }).length;
+        const waiting = rawAppts.filter((a) =>
+          ACTIVE_QUEUE_STATUSES.has((a.status || "").toLowerCase()),
+        ).length;
         setQueueCount(waiting);
       }
     } catch (err) {
@@ -140,6 +127,40 @@ export default function OrgProfile() {
   useEffect(() => {
     fetchOrgDetails();
   }, [fetchOrgDetails]);
+
+  const handleStartChat = async () => {
+    setChatStarting(true);
+    setFeedback(null);
+    try {
+      const { data } = await api.post("/api/v1/chat/conversations/start/", {
+        organization_id: org.id,
+      });
+      navigate(`/messages?conversation=${data.id}`);
+    } catch (err) {
+      console.error("Chat start failed:", err);
+      setFeedback({
+        type: "error",
+        message:
+          err.response?.data?.detail ||
+          "Could not start conversation. Please make sure you are logged in.",
+      });
+    } finally {
+      setChatStarting(false);
+    }
+  };
+
+  const handleShare = async () => {
+    try {
+      await navigator.clipboard?.writeText(window.location.href);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setFeedback({
+        type: "error",
+        message: "Could not copy link automatically.",
+      });
+    }
+  };
 
   const categories = [
     "All",
@@ -201,7 +222,7 @@ export default function OrgProfile() {
       <RoleNavbar />
 
       <main className="lg:ml-64 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
-        {/* HERO BANNER */}
+        {/* Banner */}
         <motion.div
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
@@ -214,7 +235,7 @@ export default function OrgProfile() {
               alt={org.name}
               className="w-full h-full object-cover"
             />
-            <div className="absolute inset-0 bg-gradient-to-t from-[#0B1F33]/90 via-[#102A43]/40 to-[#102A43]/20" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#0B1F33]/90 via-[#102A43]/45 to-[#102A43]/20" />
 
             <Link
               to="/customer/explore"
@@ -255,7 +276,7 @@ export default function OrgProfile() {
               </button>
             </div>
 
-            <div className="absolute bottom-6 left-6 right-6 text-white flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+            <div className="absolute bottom-6 left-6 right-6 text-white flex flex-col md:flex-row md:items-end justify-between gap-4">
               <div className="space-y-1.5">
                 <p className="text-xs font-bold uppercase tracking-wider text-teal-300">
                   {org.category}
@@ -279,47 +300,31 @@ export default function OrgProfile() {
                     <p>{org.location}</p>
                   </div>
                   <p className="text-slate-400">·</p>
-                  <div className="inline-flex items-center gap-1.5 font-bold">
-                    <div
-                      className={`w-2 h-2 rounded-full ${
-                        org.open ? "bg-emerald-400" : "bg-rose-400"
-                      }`}
-                    />
-                    <p
-                      className={
-                        org.open ? "text-emerald-300" : "text-rose-300"
-                      }
-                    >
-                      {org.open ? `Open until ${org.closes}` : "Closed"}
-                    </p>
-                  </div>
+                  <p
+                    className={`font-bold ${
+                      org.open ? "text-emerald-300" : "text-rose-300"
+                    }`}
+                  >
+                    {org.open ? `Open until ${org.closes}` : "Closed"}
+                  </p>
                 </div>
               </div>
 
-              {/* Action Buttons */}
-              <div className="flex flex-wrap gap-2.5 self-start lg:self-auto shrink-0">
+              {/* Message + Booking CTAs */}
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                 <button
                   type="button"
                   disabled={chatStarting}
                   onClick={handleStartChat}
-                  className="py-3 px-4 rounded-xl bg-white/95 hover:bg-white text-slate-800 text-xs sm:text-sm font-bold inline-flex items-center gap-2 shadow-sm transition"
+                  className="py-3 px-4 text-xs font-bold rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 text-white backdrop-blur-md transition inline-flex items-center gap-2"
                 >
-                  <MessageCircle size={17} />
-                  <p>{chatStarting ? "Opening..." : "Message"}</p>
+                  <MessageSquare size={16} />
+                  <p>{chatStarting ? "Connecting..." : "Message"}</p>
                 </button>
 
                 <Link
-                  to={`/report?type=organization&id=${org.id}&name=${encodeURIComponent(org.name)}`}
-                  className="py-3 px-4 rounded-xl bg-white/90 hover:bg-white text-slate-700 text-xs sm:text-sm font-bold inline-flex items-center gap-2 shadow-sm transition"
-                  title="Report this organization"
-                >
-                  <Flag size={16} />
-                  Report
-                </Link>
-
-                <Link
                   to={`/customer/org/${org.id}/book`}
-                  className="btn-primary py-3 px-5 rounded-xl text-xs sm:text-sm font-bold shadow-md inline-flex items-center gap-2"
+                  className="btn-primary py-3 px-6 rounded-xl text-xs sm:text-sm font-bold shadow-md inline-flex items-center gap-2"
                 >
                   <CalendarCheck size={17} />
                   Book Appointment
@@ -329,24 +334,35 @@ export default function OrgProfile() {
           </div>
         </motion.div>
 
-        {/* Inline Action Error Banner */}
+        {/* Inline Feedback Banner */}
         <AnimatePresence>
-          {actionError && (
+          {feedback && (
             <motion.div
               initial={{ opacity: 0, y: -8 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -8 }}
-              className="rounded-2xl border border-rose-200 bg-rose-50 p-4 flex items-center justify-between gap-4 text-xs font-semibold text-rose-800"
+              className={`rounded-2xl border p-4 flex items-center justify-between gap-4 text-xs font-semibold ${
+                feedback.type === "success"
+                  ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                  : "bg-rose-50 border-rose-200 text-rose-800"
+              }`}
             >
               <div className="flex items-center gap-2.5">
-                <AlertCircle size={16} className="text-rose-600 shrink-0" />
-                <p>{actionError}</p>
+                {feedback.type === "success" ? (
+                  <CheckCircle2
+                    size={18}
+                    className="text-emerald-600 shrink-0"
+                  />
+                ) : (
+                  <XCircle size={18} className="text-rose-600 shrink-0" />
+                )}
+                <p>{feedback.message}</p>
               </div>
               <button
                 type="button"
-                onClick={() => setActionError(null)}
+                onClick={() => setFeedback(null)}
                 className="text-slate-400 hover:text-slate-700"
-                aria-label="Dismiss error"
+                aria-label="Dismiss message"
               >
                 <X size={16} />
               </button>
@@ -354,9 +370,9 @@ export default function OrgProfile() {
           )}
         </AnimatePresence>
 
-        {/* 2-COLUMN CONTENT */}
+        {/* 2-Column Content */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-          {/* LEFT 2 COLUMNS */}
+          {/* Left Column: Description, Photos, Services */}
           <div className="lg:col-span-2 space-y-6">
             <div className="rounded-3xl p-6 sm:p-7 border border-slate-200 bg-white shadow-sm space-y-3">
               <h2 className="text-lg font-black text-slate-900">
@@ -364,7 +380,7 @@ export default function OrgProfile() {
               </h2>
               <p className="text-sm text-slate-600 leading-relaxed">
                 {org.description ||
-                  `${org.name} provides professional services with experienced specialists, high hygiene standards, and live queue tracking.`}
+                  `${org.name} provides professional services with experienced specialists, welcoming environments, and live queue tracking.`}
               </p>
             </div>
 
@@ -377,12 +393,12 @@ export default function OrgProfile() {
                   {org.gallery.map((src, i) => (
                     <div
                       key={i}
-                      className="relative aspect-square rounded-2xl overflow-hidden bg-slate-100 border border-slate-200 group"
+                      className="relative aspect-square rounded-2xl overflow-hidden bg-slate-100 border border-slate-200"
                     >
                       <img
                         src={src}
-                        alt={`${org.name} gallery ${i + 1}`}
-                        className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                        alt={`${org.name} view ${i + 1}`}
+                        className="w-full h-full object-cover"
                       />
                     </div>
                   ))}
@@ -390,7 +406,7 @@ export default function OrgProfile() {
               </div>
             )}
 
-            {/* Service Menu */}
+            {/* Service Catalog */}
             <div className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
@@ -398,7 +414,7 @@ export default function OrgProfile() {
                     Service Menu
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Select a service to book your appointment
+                    Select a service to schedule your appointment
                   </p>
                 </div>
 
@@ -447,14 +463,14 @@ export default function OrgProfile() {
                       </div>
                       <p className="text-xs text-slate-500 line-clamp-2 leading-relaxed">
                         {svc.description ||
-                          "Professional service tailored to your preference."}
+                          "Professional session tailored to your needs."}
                       </p>
                     </div>
 
                     <div className="pt-4 mt-4 border-t border-slate-100 flex items-center justify-between">
                       <div>
                         <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                          Price
+                          Fee
                         </p>
                         <p className="text-lg font-black text-teal-600">
                           {formatNaira(svc.price)}
@@ -474,20 +490,20 @@ export default function OrgProfile() {
 
                 {filteredServices.length === 0 && (
                   <div className="col-span-full rounded-3xl p-10 text-center text-slate-400 text-xs bg-white border border-dashed border-slate-200">
-                    No services registered under "{activeCategory}".
+                    No services listed under "{activeCategory}".
                   </div>
                 )}
               </div>
             </div>
           </div>
 
-          {/* RIGHT COLUMN */}
+          {/* Right Column: Live Queue & Venue Info */}
           <div className="space-y-6 lg:sticky lg:top-8">
             <div className="rounded-3xl p-6 border border-teal-200 bg-gradient-to-br from-white via-white to-teal-50/40 shadow-sm space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <div className="text-xs font-black uppercase tracking-wider text-teal-800 flex items-center gap-1.5">
                   <Zap size={15} className="text-teal-600" />
-                  <p>Virtual Queue</p>
+                  <p>Virtual Queue Active</p>
                 </div>
                 <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
               </div>
@@ -501,7 +517,7 @@ export default function OrgProfile() {
                     {queueCount} {queueCount === 1 ? "Person" : "People"}
                   </p>
                   <p className="text-xs text-slate-500 font-medium">
-                    waiting in line
+                    waiting right now
                   </p>
                 </div>
                 <p className="text-xs text-slate-500 mt-1.5">
@@ -563,7 +579,7 @@ export default function OrgProfile() {
               <div className="pt-4 border-t border-slate-100 flex items-center gap-2.5 text-xs text-slate-500">
                 <ShieldCheck size={18} className="text-emerald-600 shrink-0" />
                 <p>
-                  Verified QueueLess partner with instant booking confirmation.
+                  Verified QueueLess partner with arrival-time confirmation.
                 </p>
               </div>
             </div>

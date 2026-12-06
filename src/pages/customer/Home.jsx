@@ -1,572 +1,498 @@
 import { useState, useEffect, useCallback } from "react";
-import { useParams, Link } from "react-router-dom";
-import { motion, AnimatePresence } from "framer-motion";
+import { Link, useNavigate } from "react-router-dom";
+import { motion } from "framer-motion";
 import RoleNavbar from "../../components/layout/RoleNavbar";
+import { useAuth } from "../../context/AuthContext";
 import api from "../../api/client";
 import {
-  Star,
-  MapPin,
+  Search,
+  Calendar,
   Clock,
-  ChevronLeft,
-  Phone,
-  ShieldCheck,
+  MapPin,
+  Star,
   ArrowRight,
-  Share2,
-  Heart,
+  Sparkles,
   Zap,
-  CalendarCheck,
-  MessageSquare,
+  RefreshCw,
   AlertCircle,
-  Check,
-  CheckCircle2,
-  XCircle,
-  X,
+  Building2,
 } from "lucide-react";
 
-const FALLBACK_VENUE_IMAGE =
+const HERO_IMAGE =
   "https://images.unsplash.com/photo-1521791136064-7986c2920216?auto=format&fit=crop&w=1500&q=85";
 
-export default function OrgProfile() {
-  const { orgId } = useParams();
+const FALLBACK_VENUE_IMAGE =
+  "https://images.unsplash.com/photo-1585747860715-2ba37e788b70?auto=format&fit=crop&w=1200&q=80";
 
-  const [org, setOrg] = useState(null);
-  const [services, setServices] = useState([]);
-  const [queueCount, setQueueCount] = useState(0);
+const ACTIVE_STATUSES = new Set([
+  "pending",
+  "confirmed",
+  "rescheduled",
+  "checked_in",
+  "in_queue",
+  "in_service",
+  "in_progress",
+]);
+
+function getEndMs(a) {
+  if (a.end_at) {
+    const t = new Date(a.end_at).getTime();
+    if (!Number.isNaN(t)) return t;
+  }
+  const startRaw = a.start_at || a.scheduled_at;
+  if (startRaw) {
+    const startMs = new Date(startRaw).getTime();
+    if (!Number.isNaN(startMs)) {
+      const mins = Number(a.duration_minutes || a.duration || 45);
+      return startMs + mins * 60000;
+    }
+  }
+  return null;
+}
+
+function getStartMs(a) {
+  const raw = a.start_at || a.scheduled_at;
+  const t = raw ? new Date(raw).getTime() : Number.MAX_SAFE_INTEGER;
+  return Number.isNaN(t) ? Number.MAX_SAFE_INTEGER : t;
+}
+
+export default function CustomerHome() {
+  const { user } = useAuth();
+  const navigate = useNavigate();
+
+  const [organizations, setOrganizations] = useState([]);
+  const [appointments, setAppointments] = useState([]);
+  const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const [activeCategory, setActiveCategory] = useState("All");
-  const [liked, setLiked] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [chatStarting, setChatStarting] = useState(false);
-  const [feedback, setFeedback] = useState(null);
-
-  const formatNaira = (amt) =>
-    new Intl.NumberFormat("en-NG", {
-      style: "currency",
-      currency: "NGN",
-      maximumFractionDigits: 0,
-    }).format(amt || 0);
-
-  const fetchOrgDetails = useCallback(async () => {
-    setLoading(true);
+  const loadDashboard = useCallback(async (isSilent = false) => {
+    if (!isSilent) setLoading(true);
+    else setRefreshing(true);
     setError(null);
 
     try {
-      const [orgRes, svcRes, apptRes] = await Promise.allSettled([
-        api.get(`/api/v1/organizations/${orgId}/`),
-        api.get(`/api/v1/services/?organization=${orgId}`),
-        api.get(`/api/v1/appointments/?organization=${orgId}`),
+      const [orgRes, aptRes] = await Promise.allSettled([
+        api.get("/api/v1/organizations/"),
+        api.get("/api/v1/appointments/", { params: { scope: "personal" } }),
       ]);
 
       if (orgRes.status === "fulfilled") {
-        const d = orgRes.value.data;
-        setOrg({
-          id: d.id,
-          name: d.name || "Business Profile",
-          category: d.category || "Professional Service",
-          location: d.location || d.address || "Lagos, Nigeria",
-          distance: d.distance || "Near you",
-          rating: parseFloat(d.rating || d.average_rating || 5.0),
-          reviews: parseInt(d.reviews || d.review_count || 0, 10),
-          description: d.description || "",
-          hours:
-            d.hours ||
-            d.opening_hours ||
-            "Monday - Saturday: 9:00 AM - 8:00 PM",
-          phone: d.phone || d.contact_phone || "+234 812 345 6789",
-          image: d.image || d.avatar_url || null,
-          gallery: d.gallery || [],
-          open: d.open !== undefined ? d.open : true,
-          closes: d.closes || "8:00 PM",
-        });
-      } else {
-        throw new Error("Organization not found");
+        const rawOrgs = Array.isArray(orgRes.value.data)
+          ? orgRes.value.data
+          : orgRes.value.data?.results || [];
+        setOrganizations(rawOrgs);
       }
 
-      if (svcRes.status === "fulfilled") {
-        const rawSvc = Array.isArray(svcRes.value.data)
-          ? svcRes.value.data
-          : svcRes.value.data?.results || [];
-        setServices(rawSvc);
+      if (aptRes.status === "fulfilled") {
+        const rawApts = Array.isArray(aptRes.value.data)
+          ? aptRes.value.data
+          : aptRes.value.data?.results || [];
+        setAppointments(rawApts);
+        setNowMs(Date.now());
       }
 
-      if (apptRes.status === "fulfilled") {
-        const rawAppts = Array.isArray(apptRes.value.data)
-          ? apptRes.value.data
-          : apptRes.value.data?.results || [];
-        const waiting = rawAppts.filter((a) => {
-          const s = (a.status || "").toLowerCase();
-          return s === "pending" || s === "in_progress";
-        }).length;
-        setQueueCount(waiting);
+      if (orgRes.status !== "fulfilled" && aptRes.status !== "fulfilled") {
+        throw new Error("Unable to reach server");
       }
     } catch (err) {
-      console.error("Failed to load organization:", err);
-      setError("Could not retrieve business details from the server.");
+      console.error("Home load error:", err);
+      setError("Could not load dashboard data from the backend.");
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
-  }, [orgId]);
+  }, []);
 
   useEffect(() => {
-    fetchOrgDetails();
-  }, [fetchOrgDetails]);
+    loadDashboard();
+    const clock = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(clock);
+  }, [loadDashboard]);
 
-  const handleStartChat = async () => {
-    setChatStarting(true);
-    setFeedback(null);
-    try {
-      await api.post("/api/v1/chat/conversations/start/", {
-        organization_id: org.id,
-      });
-      setFeedback({
-        type: "success",
-        message:
-          "Conversation opened. Use the Messages widget at the bottom right to chat.",
-      });
-    } catch (err) {
-      console.error("Chat start failed:", err);
-      setFeedback({
-        type: "error",
-        message:
-          "Could not start conversation. Please make sure you are logged in.",
-      });
-    } finally {
-      setChatStarting(false);
-    }
+  const handleSearchSubmit = (e) => {
+    e.preventDefault();
+    const q = searchQuery.trim();
+    navigate(
+      q ? `/customer/explore?q=${encodeURIComponent(q)}` : "/customer/explore",
+    );
   };
 
-  const handleShare = async () => {
-    try {
-      await navigator.clipboard?.writeText(window.location.href);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setFeedback({
-        type: "error",
-        message: "Could not copy link automatically.",
-      });
-    }
-  };
+  const activeAppointments = appointments
+    .filter((a) => {
+      const st = (a.status || "").toLowerCase();
+      if (!ACTIVE_STATUSES.has(st)) return false;
+      if (st === "in_progress" || st === "in_service" || st === "checked_in") {
+        return true;
+      }
+      const endMs = getEndMs(a);
+      return endMs === null || endMs > nowMs;
+    })
+    .sort((a, b) => getStartMs(a) - getStartMs(b));
 
-  const categories = [
-    "All",
-    ...new Set(services.map((s) => s.category).filter(Boolean)),
-  ];
+  const nextAppointment = activeAppointments[0] || null;
 
-  const filteredServices =
-    activeCategory === "All"
-      ? services
-      : services.filter((s) => s.category === activeCategory);
+  const firstName =
+    user?.full_name?.split(" ")[0] ||
+    user?.first_name ||
+    user?.email?.split("@")[0] ||
+    "there";
 
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-slate-50">
-        <RoleNavbar />
-        <main className="lg:ml-64 min-h-[75vh] flex flex-col items-center justify-center p-6 gap-4">
-          <img
-            src="/queless.png"
-            alt="QueueLess"
-            className="h-12 w-auto animate-pulse"
-          />
-          <p className="text-xs font-medium text-slate-400">
-            Loading business profile...
-          </p>
-        </main>
-      </div>
-    );
-  }
-
-  if (error || !org) {
-    return (
-      <div className="min-h-screen bg-slate-50">
-        <RoleNavbar />
-        <main className="lg:ml-64 min-h-[75vh] flex items-center justify-center p-6 text-center">
-          <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200 p-8 shadow-sm space-y-4">
-            <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
-              <AlertCircle size={24} />
-            </div>
-            <h2 className="text-lg font-black text-slate-900">
-              Organization Not Found
-            </h2>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              {error || "This organization does not exist in the database."}
-            </p>
-            <Link
-              to="/customer/explore"
-              className="btn-primary text-xs px-5 py-2.5 rounded-xl font-bold inline-block"
-            >
-              Back to Explore
-            </Link>
-          </div>
-        </main>
-      </div>
-    );
-  }
+  const filteredOrgs = searchQuery.trim()
+    ? organizations.filter((o) => {
+        const q = searchQuery.trim().toLowerCase();
+        return (
+          (o.name || "").toLowerCase().includes(q) ||
+          (o.category || "").toLowerCase().includes(q) ||
+          (o.location || o.address || "").toLowerCase().includes(q)
+        );
+      })
+    : organizations;
 
   return (
     <div className="min-h-screen bg-slate-50">
       <RoleNavbar />
 
       <main className="lg:ml-64 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
-        {/* Banner */}
-        <motion.div
-          initial={{ opacity: 0, y: 10 }}
+        {/* Hero Banner */}
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.35 }}
-          className="relative rounded-3xl overflow-hidden shadow-md border border-slate-200 bg-[#102A43]"
+          className="relative overflow-hidden rounded-3xl bg-[#102A43] text-white shadow-md border border-slate-200/40"
         >
-          <div className="relative h-64 sm:h-80 md:h-96 w-full">
-            <img
-              src={org.image || FALLBACK_VENUE_IMAGE}
-              alt={org.name}
-              className="w-full h-full object-cover"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-[#0B1F33]/90 via-[#102A43]/45 to-[#102A43]/20" />
+          <img
+            src={HERO_IMAGE}
+            alt="QueueLess customer home"
+            className="absolute inset-0 w-full h-full object-cover"
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#0B1F33]/95 via-[#102A43]/85 to-[#16A6A1]/45" />
 
-            <Link
-              to="/customer/explore"
-              className="absolute top-5 left-5 w-11 h-11 rounded-2xl bg-white/95 hover:bg-white text-slate-900 flex items-center justify-center shadow-md transition backdrop-blur-md"
-              title="Back to explore"
-            >
-              <ChevronLeft size={22} />
-            </Link>
+          <div className="relative z-10 p-6 sm:p-8 lg:p-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+            <div className="space-y-3 max-w-2xl">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 border border-white/15 text-[11px] font-bold uppercase tracking-wider text-teal-300">
+                <Sparkles size={13} />
+                <p>Personal Workspace</p>
+              </div>
 
-            <div className="absolute top-5 right-5 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setLiked(!liked)}
-                className="w-11 h-11 rounded-2xl bg-white/95 hover:bg-white text-slate-900 flex items-center justify-center shadow-md transition backdrop-blur-md"
-                aria-label="Save favorite"
+              <h1 className="text-2xl sm:text-4xl font-black tracking-tight text-white">
+                Welcome back, {firstName}
+              </h1>
+
+              <p className="text-sm text-slate-200 leading-relaxed">
+                Discover verified venues, reserve your slot ahead of time, and
+                track live queues from anywhere.
+              </p>
+
+              <form
+                onSubmit={handleSearchSubmit}
+                className="pt-2 flex flex-col sm:flex-row gap-2.5 max-w-xl"
               >
-                <Heart
-                  size={20}
-                  className={
-                    liked ? "text-rose-500 fill-rose-500" : "text-slate-700"
-                  }
-                />
-              </button>
-              <button
-                type="button"
-                onClick={handleShare}
-                className="h-11 px-3.5 rounded-2xl bg-white/95 hover:bg-white text-slate-900 flex items-center justify-center gap-1.5 shadow-md transition backdrop-blur-md text-xs font-bold"
-                title="Share business"
-              >
-                {copied ? (
-                  <>
-                    <Check size={16} className="text-emerald-600" />
-                    <p className="text-emerald-700">Copied</p>
-                  </>
-                ) : (
-                  <Share2 size={18} className="text-slate-700" />
-                )}
-              </button>
+                <div className="relative flex-1">
+                  <Search
+                    size={16}
+                    className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
+                  />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search clinics, salons, auto care..."
+                    className="w-full pl-10 pr-4 py-3 rounded-xl bg-white text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-medium focus:outline-none focus:ring-2 focus:ring-teal-400"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="btn-primary px-6 py-3 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 shadow-sm shrink-0"
+                >
+                  Explore
+                  <ArrowRight size={15} />
+                </button>
+              </form>
             </div>
 
-            <div className="absolute bottom-6 left-6 right-6 text-white flex flex-col md:flex-row md:items-end justify-between gap-4">
-              <div className="space-y-1.5">
-                <p className="text-xs font-bold uppercase tracking-wider text-teal-300">
-                  {org.category}
-                </p>
-                <h1 className="text-2xl sm:text-4xl font-black tracking-tight">
-                  {org.name}
-                </h1>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-xs sm:text-sm text-slate-200">
-                  <div className="flex items-center gap-1 font-bold text-white">
-                    <Star size={15} className="text-amber-400 fill-amber-400" />
-                    <p>{org.rating.toFixed(1)}</p>
-                    {org.reviews > 0 && (
-                      <p className="text-slate-300 font-normal">
-                        ({org.reviews} verified reviews)
-                      </p>
-                    )}
-                  </div>
-                  <p className="text-slate-400">·</p>
-                  <div className="flex items-center gap-1.5">
-                    <MapPin size={15} className="text-teal-300 shrink-0" />
-                    <p>{org.location}</p>
-                  </div>
-                  <p className="text-slate-400">·</p>
-                  <p
-                    className={`font-bold ${
-                      org.open ? "text-emerald-300" : "text-rose-300"
-                    }`}
-                  >
-                    {org.open ? `Open until ${org.closes}` : "Closed"}
-                  </p>
-                </div>
-              </div>
+            <div className="flex flex-wrap lg:flex-col gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => loadDashboard(true)}
+                disabled={refreshing}
+                className="px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold inline-flex items-center gap-2 backdrop-blur-md border border-white/15 transition"
+              >
+                <RefreshCw
+                  size={14}
+                  className={refreshing ? "animate-spin text-teal-300" : ""}
+                />
+                <p>{refreshing ? "Syncing..." : "Refresh"}</p>
+              </button>
 
-              {/* Message + Booking CTAs */}
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                <button
-                  type="button"
-                  disabled={chatStarting}
-                  onClick={handleStartChat}
-                  className="py-3 px-4 text-xs font-bold rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 text-white backdrop-blur-md transition inline-flex items-center gap-2"
-                >
-                  <MessageSquare size={16} />
-                  <p>{chatStarting ? "Connecting..." : "Message"}</p>
-                </button>
-
-                <Link
-                  to={`/customer/org/${org.id}/book`}
-                  className="btn-primary py-3 px-6 rounded-xl text-xs sm:text-sm font-bold shadow-md inline-flex items-center gap-2"
-                >
-                  <CalendarCheck size={17} />
-                  Book Appointment
-                </Link>
-              </div>
+              <Link
+                to="/organization/create"
+                className="px-4 py-2.5 rounded-xl bg-white text-[#102A43] hover:bg-teal-50 text-xs font-bold inline-flex items-center gap-2 shadow-sm transition"
+              >
+                <Building2 size={14} className="text-teal-600" />
+                <p>Register a Business</p>
+              </Link>
             </div>
           </div>
-        </motion.div>
+        </motion.section>
 
-        {/* Inline Feedback Banner */}
-        <AnimatePresence>
-          {feedback && (
-            <motion.div
-              initial={{ opacity: 0, y: -8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              className={`rounded-2xl border p-4 flex items-center justify-between gap-4 text-xs font-semibold ${
-                feedback.type === "success"
-                  ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                  : "bg-rose-50 border-rose-200 text-rose-800"
-              }`}
+        {error && (
+          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <AlertCircle size={16} className="text-amber-600 shrink-0" />
+              <p>{error}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => loadDashboard()}
+              className="underline font-bold shrink-0"
             >
-              <div className="flex items-center gap-2.5">
-                {feedback.type === "success" ? (
-                  <CheckCircle2
-                    size={18}
-                    className="text-emerald-600 shrink-0"
-                  />
-                ) : (
-                  <XCircle size={18} className="text-rose-600 shrink-0" />
-                )}
-                <p>{feedback.message}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setFeedback(null)}
-                className="text-slate-400 hover:text-slate-700"
-                aria-label="Dismiss message"
-              >
-                <X size={16} />
-              </button>
-            </motion.div>
-          )}
-        </AnimatePresence>
+              Retry
+            </button>
+          </div>
+        )}
 
-        {/* 2-Column Content */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-          {/* Left Column: Description, Photos, Services */}
-          <div className="lg:col-span-2 space-y-6">
-            <div className="rounded-3xl p-6 sm:p-7 border border-slate-200 bg-white shadow-sm space-y-3">
-              <h2 className="text-lg font-black text-slate-900">
-                About {org.name}
-              </h2>
-              <p className="text-sm text-slate-600 leading-relaxed">
-                {org.description ||
-                  `${org.name} provides professional services with experienced specialists, welcoming environments, and live queue tracking.`}
-              </p>
+        {/* Quick Status Cards */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="lg:col-span-2 rounded-3xl p-6 border border-slate-200 bg-white shadow-sm flex flex-col justify-between gap-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <Calendar size={17} className="text-teal-600" />
+                <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider">
+                  Upcoming Booking
+                </h2>
+              </div>
+              <Link
+                to="/customer/appointments"
+                className="text-xs font-bold text-teal-700 hover:underline inline-flex items-center gap-1"
+              >
+                View All ({appointments.length})
+                <ArrowRight size={13} />
+              </Link>
             </div>
 
-            {org.gallery && org.gallery.length > 0 && (
-              <div className="rounded-3xl p-6 sm:p-7 border border-slate-200 bg-white shadow-sm space-y-4">
-                <h2 className="text-lg font-black text-slate-900">
-                  Photos & Atmosphere
-                </h2>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  {org.gallery.map((src, i) => (
-                    <div
-                      key={i}
-                      className="relative aspect-square rounded-2xl overflow-hidden bg-slate-100 border border-slate-200"
-                    >
-                      <img
-                        src={src}
-                        alt={`${org.name} view ${i + 1}`}
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                  ))}
+            {loading ? (
+              <div className="py-8 flex flex-col items-center justify-center gap-3">
+                <img
+                  src="/queless.png"
+                  alt="QueueLess"
+                  className="h-10 w-auto animate-pulse"
+                />
+                <p className="text-xs text-slate-400">
+                  Checking your bookings...
+                </p>
+              </div>
+            ) : nextAppointment ? (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-2xl bg-slate-50 border border-slate-200">
+                <div className="space-y-1.5 min-w-0">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-200 text-[10px] font-bold uppercase tracking-wider">
+                    <p>
+                      {(nextAppointment.status || "pending").replace("_", " ")}
+                    </p>
+                  </div>
+                  <h3 className="text-base font-black text-slate-900 truncate">
+                    {nextAppointment.service_name ||
+                      nextAppointment.service?.name ||
+                      "Scheduled Service"}
+                  </h3>
+                  <p className="text-xs text-slate-600 font-medium truncate">
+                    {nextAppointment.organization_name ||
+                      nextAppointment.organization?.name ||
+                      "QueueLess Partner"}{" "}
+                    ·{" "}
+                    {nextAppointment.worker_name ||
+                      nextAppointment.worker?.name ||
+                      "Assigned Specialist"}
+                  </p>
+                  <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                    <Clock size={13} className="text-teal-600" />
+                    <p>
+                      {nextAppointment.date || "Scheduled"} at{" "}
+                      {nextAppointment.time || "Confirmed Slot"}
+                    </p>
+                  </div>
                 </div>
+
+                <Link
+                  to={`/customer/appointments/${nextAppointment.id}`}
+                  className="btn-primary text-xs px-5 py-2.5 rounded-xl font-bold inline-flex items-center justify-center gap-1.5 shrink-0 shadow-sm"
+                >
+                  Manage Booking
+                  <ArrowRight size={14} />
+                </Link>
+              </div>
+            ) : (
+              <div className="py-6 text-center space-y-3">
+                <p className="text-xs font-semibold text-slate-600">
+                  You have no upcoming appointments right now.
+                </p>
+                <Link
+                  to="/customer/explore"
+                  className="btn-primary text-xs px-5 py-2.5 rounded-xl font-bold inline-flex items-center gap-1.5 shadow-sm"
+                >
+                  Book an Appointment
+                  <ArrowRight size={14} />
+                </Link>
               </div>
             )}
+          </div>
 
-            {/* Service Catalog */}
-            <div className="space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <h2 className="text-xl font-black text-slate-900">
-                    Service Menu
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Select a service to schedule your appointment
-                  </p>
+          <div className="rounded-3xl p-6 border border-teal-200 bg-gradient-to-br from-white via-white to-teal-50/40 shadow-sm flex flex-col justify-between gap-4">
+            <div className="space-y-3">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                <div className="text-xs font-black uppercase tracking-wider text-teal-800 flex items-center gap-1.5">
+                  <Zap size={15} className="text-teal-600" />
+                  <p>Live Queue Status</p>
                 </div>
-
-                {categories.length > 1 && (
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none">
-                    {categories.map((cat) => (
-                      <button
-                        key={cat}
-                        type="button"
-                        onClick={() => setActiveCategory(cat)}
-                        className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition whitespace-nowrap ${
-                          activeCategory === cat
-                            ? "bg-[#102A43] text-white shadow-sm"
-                            : "bg-white border border-slate-200 text-slate-600 hover:border-teal-300"
-                        }`}
-                      >
-                        {cat}
-                      </button>
-                    ))}
-                  </div>
-                )}
+                <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {filteredServices.map((svc, idx) => (
+              <div className="space-y-1">
+                <p className="text-3xl font-black text-slate-900">
+                  {activeAppointments.length}
+                </p>
+                <p className="text-xs text-slate-500">
+                  Active{" "}
+                  {activeAppointments.length === 1 ? "ticket" : "tickets"} in
+                  your queue pipeline
+                </p>
+              </div>
+            </div>
+
+            <Link
+              to="/customer/queue"
+              className="w-full py-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm transition"
+            >
+              Open Virtual Queue
+              <ArrowRight size={13} />
+            </Link>
+          </div>
+        </div>
+
+        {/* Explore Businesses */}
+        <section className="space-y-4">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <h2 className="text-xl font-black text-slate-900">
+                Explore Businesses
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Pick a partner venue to view services and book an open slot
+              </p>
+            </div>
+            <Link
+              to="/customer/explore"
+              className="text-xs font-bold text-teal-700 hover:underline inline-flex items-center gap-1 shrink-0"
+            >
+              See All
+              <ArrowRight size={13} />
+            </Link>
+          </div>
+
+          {loading ? (
+            <div className="py-12 flex flex-col items-center justify-center gap-3">
+              <img
+                src="/queless.png"
+                alt="QueueLess"
+                className="h-10 w-auto animate-pulse"
+              />
+              <p className="text-xs text-slate-400">Loading nearby venues...</p>
+            </div>
+          ) : filteredOrgs.length > 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+              {filteredOrgs.slice(0, 6).map((org, idx) => {
+                const rating = parseFloat(
+                  org.rating_avg ?? org.rating ?? org.average_rating ?? 5.0,
+                );
+                const img =
+                  org.image ||
+                  org.cover_url ||
+                  org.logo_url ||
+                  FALLBACK_VENUE_IMAGE;
+
+                return (
                   <motion.div
-                    key={svc.id}
+                    key={org.id}
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{
                       duration: 0.25,
                       delay: Math.min(idx * 0.04, 0.2),
                     }}
-                    className="rounded-3xl p-5 border border-slate-200 bg-white hover:border-teal-300 hover:shadow-md transition flex flex-col justify-between group shadow-sm"
+                    className="rounded-3xl border border-slate-200 bg-white shadow-sm overflow-hidden flex flex-col justify-between hover:shadow-md hover:border-teal-300 transition group"
                   >
-                    <div className="space-y-2">
-                      <div className="flex items-start justify-between gap-2">
-                        <h4 className="font-bold text-slate-900 text-base group-hover:text-teal-700 transition">
-                          {svc.name}
-                        </h4>
-                        <div className="text-xs font-semibold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-lg shrink-0">
-                          <p>{svc.duration || svc.duration_minutes || 45} mins</p>
+                    <div>
+                      <div className="relative h-40 w-full bg-[#102A43] overflow-hidden">
+                        <img
+                          src={img}
+                          alt={org.name}
+                          className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                        />
+                        <div className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-white/95 text-slate-900 text-[11px] font-bold inline-flex items-center gap-1 shadow-sm">
+                          <Star
+                            size={12}
+                            className="text-amber-400 fill-amber-400"
+                          />
+                          <p>{rating.toFixed(1)}</p>
                         </div>
                       </div>
-                      <p className="text-xs text-slate-500 line-clamp-2 leading-relaxed">
-                        {svc.description ||
-                          "Professional session tailored to your needs."}
-                      </p>
+
+                      <div className="p-5 space-y-2">
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-teal-600">
+                          {org.category || "Professional Service"}
+                        </p>
+                        <h3 className="font-bold text-slate-900 text-base truncate">
+                          {org.name}
+                        </h3>
+                        <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                          <MapPin
+                            size={13}
+                            className="text-teal-600 shrink-0"
+                          />
+                          <p className="truncate">
+                            {org.location || org.address || "Lagos, Nigeria"}
+                          </p>
+                        </div>
+                      </div>
                     </div>
 
-                    <div className="pt-4 mt-4 border-t border-slate-100 flex items-center justify-between">
-                      <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                          Fee
-                        </p>
-                        <p className="text-lg font-black text-teal-600">
-                          {formatNaira(svc.price)}
-                        </p>
-                      </div>
-
+                    <div className="px-5 pb-5 pt-2 flex items-center gap-2">
                       <Link
-                        to={`/customer/org/${org.id}/book?service=${svc.id}`}
-                        className="btn-primary text-xs px-4 py-2.5 rounded-xl font-bold inline-flex items-center gap-1.5 shadow-sm"
+                        to={`/customer/org/${org.id}`}
+                        className="flex-1 py-2.5 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold text-center transition"
                       >
-                        Book Slot
-                        <ArrowRight size={13} />
+                        View Profile
+                      </Link>
+                      <Link
+                        to={`/customer/org/${org.id}/book`}
+                        className="flex-1 btn-primary py-2.5 px-3 rounded-xl text-xs font-bold text-center shadow-sm"
+                      >
+                        Book Now
                       </Link>
                     </div>
                   </motion.div>
-                ))}
-
-                {filteredServices.length === 0 && (
-                  <div className="col-span-full rounded-3xl p-10 text-center text-slate-400 text-xs bg-white border border-dashed border-slate-200">
-                    No services listed under "{activeCategory}".
-                  </div>
-                )}
-              </div>
+                );
+              })}
             </div>
-          </div>
-
-          {/* Right Column: Live Queue & Venue Info */}
-          <div className="space-y-6 lg:sticky lg:top-8">
-            <div className="rounded-3xl p-6 border border-teal-200 bg-gradient-to-br from-white via-white to-teal-50/40 shadow-sm space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                <div className="text-xs font-black uppercase tracking-wider text-teal-800 flex items-center gap-1.5">
-                  <Zap size={15} className="text-teal-600" />
-                  <p>Virtual Queue Active</p>
-                </div>
-                <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-              </div>
-
-              <div>
-                <p className="text-[11px] text-slate-400 uppercase font-bold tracking-wider">
-                  Current Walk-in Line
-                </p>
-                <div className="flex items-baseline gap-2 mt-1">
-                  <p className="text-3xl font-black text-slate-900">
-                    {queueCount} {queueCount === 1 ? "Person" : "People"}
-                  </p>
-                  <p className="text-xs text-slate-500 font-medium">
-                    waiting right now
-                  </p>
-                </div>
-                <p className="text-xs text-slate-500 mt-1.5">
-                  Est. wait:{" "}
-                  <strong className="text-teal-600">
-                    ~{queueCount * 15} mins
-                  </strong>
-                </p>
-              </div>
-
-              <Link
-                to={`/customer/queue?org=${org.id}`}
-                className="w-full py-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm transition"
-              >
-                Join Live Queue Remotely
-                <ArrowRight size={13} />
-              </Link>
+          ) : (
+            <div className="rounded-3xl p-12 text-center border border-dashed border-slate-200 bg-white space-y-3 shadow-sm">
+              <img
+                src="/queless.png"
+                alt="QueueLess"
+                className="h-9 w-auto mx-auto opacity-80"
+              />
+              <p className="text-sm font-bold text-slate-900">
+                No businesses found yet
+              </p>
+              <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                Organizations created on the platform will appear here for
+                customers to explore and book.
+              </p>
             </div>
-
-            <div className="rounded-3xl p-6 border border-slate-200 bg-white shadow-sm space-y-5">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                <h3 className="text-sm font-black text-slate-900">
-                  Business Information
-                </h3>
-                <img src="/queless.png" alt="QueueLess" className="h-5 w-auto" />
-              </div>
-
-              <div className="space-y-4 text-xs">
-                <div className="flex items-start gap-3 text-slate-600">
-                  <MapPin size={18} className="text-teal-600 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <p className="font-bold text-slate-900">Address</p>
-                    <p>{org.location}</p>
-                    <p className="text-[11px] text-slate-400">{org.distance}</p>
-                  </div>
-                </div>
-
-                <div className="flex items-start gap-3 text-slate-600">
-                  <Clock size={18} className="text-amber-600 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <p className="font-bold text-slate-900">Opening Hours</p>
-                    <p>{org.hours}</p>
-                  </div>
-                </div>
-
-                <div className="flex items-start gap-3 text-slate-600">
-                  <Phone size={18} className="text-blue-600 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <p className="font-bold text-slate-900">Phone Support</p>
-                    <p>{org.phone}</p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="pt-4 border-t border-slate-100 flex items-center gap-2.5 text-xs text-slate-500">
-                <ShieldCheck size={18} className="text-emerald-600 shrink-0" />
-                <p>
-                  Verified QueueLess partner with arrival-time confirmation.
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
+          )}
+        </section>
       </main>
     </div>
   );
