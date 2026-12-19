@@ -73,11 +73,16 @@ export function AuthProvider({ children }) {
       });
       const profile = data.user || data.profile || data;
 
+      const resolvedRole =
+        profile.is_superuser || profile.is_staff || profile.role === "admin"
+          ? "admin"
+          : profile.role || "customer";
+
       let organizations = Array.isArray(profile.organizations)
         ? profile.organizations
         : [];
 
-      if (organizations.length === 0) {
+      if (!Array.isArray(profile.organizations) && resolvedRole !== "admin") {
         try {
           const orgRes = await api.get("/api/v1/manage/organizations/");
           const list = Array.isArray(orgRes.data)
@@ -90,11 +95,6 @@ export function AuthProvider({ children }) {
           // User does not manage any organizations yet
         }
       }
-
-      const resolvedRole =
-        profile.is_superuser || profile.is_staff || profile.role === "admin"
-          ? "admin"
-          : profile.role || "customer";
 
       const merged = {
         ...profile,

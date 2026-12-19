@@ -21,18 +21,27 @@ import {
 const HERO_IMAGE =
   "https://images.unsplash.com/photo-1517245386807-bb43f82c33c4?auto=format&fit=crop&w=1500&q=80";
 
+const TERMINAL_STATUSES = new Set([
+  "completed",
+  "cancelled",
+  "rejected",
+  "no_show",
+]);
+
+function toLocalDateKey(dateObj) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, "0");
+  const d = String(dateObj.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 export default function OrgDashboard() {
   const { user, updateProfile } = useAuth();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [org, setOrg] = useState(() => user?.organizations?.[0] || null);
   const [appointments, setAppointments] = useState([]);
-  const [stats, setStats] = useState({
-    queueCount: 0,
-    totalBookings: 0,
-    completed: 0,
-    revenue: 0,
-  });
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [error, setError] = useState(null);
 
   const formatNaira = (amt) =>
@@ -43,8 +52,8 @@ export default function OrgDashboard() {
     }).format(amt || 0);
 
   const loadOrgData = useCallback(async (isSilent = false) => {
-    if (isSilent) setRefreshing(true);
-    else setLoading(true);
+    if (!isSilent) setLoading(true);
+    else setRefreshing(true);
     setError(null);
 
     try {
@@ -68,39 +77,64 @@ export default function OrgDashboard() {
         ? aptRes.data
         : aptRes.data?.results || [];
 
-      const parsed = raw.map((item) => ({
-        id: item.id,
-        customer_name:
-          item.customer_name || item.customer?.full_name || "Walk-in Client",
-        service_name:
-          item.service_name || item.service?.name || "General Service",
-        worker_name:
-          item.worker_name || item.worker?.full_name || "Assigned Specialist",
-        duration: item.duration || item.service?.duration || 0,
-        price: parseFloat(
-          item.price || item.service?.price || item.total_amount || 0,
-        ),
-        status: (item.status || "pending").toLowerCase(),
-        time: item.time || item.scheduled_time || "Scheduled",
-      }));
+      const parsed = raw.map((item) => {
+        const startRaw = item.start_at || item.scheduled_at;
+        const startDate = startRaw ? new Date(startRaw) : null;
+        const validStart = startDate && !Number.isNaN(startDate.getTime());
+        const duration =
+          item.duration_minutes ||
+          item.duration ||
+          item.service?.duration ||
+          45;
+
+        const endRaw = item.end_at;
+        const endDate = endRaw ? new Date(endRaw) : null;
+        const endMs =
+          endDate && !Number.isNaN(endDate.getTime())
+            ? endDate.getTime()
+            : validStart
+              ? startDate.getTime() + duration * 60000
+              : null;
+
+        const dateKey = validStart
+          ? toLocalDateKey(startDate)
+          : item.date || "";
+
+        const displayTime =
+          item.time ||
+          item.scheduled_time ||
+          (validStart
+            ? startDate.toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+              })
+            : "Scheduled");
+
+        return {
+          id: item.id,
+          customer_name:
+            item.customer_name || item.customer?.full_name || "Walk-in Client",
+          service_name:
+            item.service_name || item.service?.name || "General Service",
+          worker_name:
+            item.worker_name ||
+            item.worker?.name ||
+            item.worker?.full_name ||
+            "Assigned Specialist",
+          duration,
+          price: parseFloat(
+            item.price || item.service?.price || item.total_amount || 0,
+          ),
+          status: (item.status || "pending").toLowerCase(),
+          dateKey,
+          startMs: validStart ? startDate.getTime() : 0,
+          endMs,
+          time: displayTime,
+        };
+      });
 
       setAppointments(parsed);
-
-      const completedList = parsed.filter((a) => a.status === "completed");
-      const inQueueList = parsed.filter(
-        (a) => a.status === "pending" || a.status === "in_progress",
-      );
-      const totalRev = completedList.reduce(
-        (sum, a) => sum + (a.price || 0),
-        0,
-      );
-
-      setStats({
-        queueCount: inQueueList.length,
-        totalBookings: parsed.length,
-        completed: completedList.length,
-        revenue: totalRev,
-      });
+      setNowMs(Date.now());
     } catch (err) {
       console.error("Org dashboard fetch error:", err);
       setError(
@@ -115,8 +149,65 @@ export default function OrgDashboard() {
   useEffect(() => {
     loadOrgData();
     const timer = setInterval(() => loadOrgData(true), 15000);
-    return () => clearInterval(timer);
+    const clock = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => {
+      clearInterval(timer);
+      clearInterval(clock);
+    };
   }, [loadOrgData]);
+
+  const todayDate = new Date(nowMs);
+  const todayKey = toLocalDateKey(todayDate);
+  const todayLabel = todayDate.toLocaleDateString("en-NG", {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+
+  const todaysSchedule = appointments
+    .filter((a) => {
+      if (a.dateKey !== todayKey) return false;
+      if (
+        a.status === "cancelled" ||
+        a.status === "rejected" ||
+        a.status === "no_show"
+      ) {
+        return false;
+      }
+      if (
+        a.status === "completed" ||
+        a.status === "in_progress" ||
+        a.status === "in_service" ||
+        a.status === "checked_in"
+      ) {
+        return true;
+      }
+      return a.endMs === null || a.endMs > nowMs;
+    })
+    .sort((a, b) => a.startMs - b.startMs);
+
+  const inQueueList = appointments.filter((a) => {
+    if (TERMINAL_STATUSES.has(a.status)) return false;
+    if (
+      a.status === "in_progress" ||
+      a.status === "in_service" ||
+      a.status === "checked_in"
+    ) {
+      return true;
+    }
+    return a.endMs === null || a.endMs > nowMs;
+  });
+
+  const completedList = appointments.filter((a) => a.status === "completed");
+  const totalRev = completedList.reduce((sum, a) => sum + (a.price || 0), 0);
+
+  const stats = {
+    queueCount: inQueueList.length,
+    totalBookings: appointments.length,
+    completed: completedList.length,
+    revenue: totalRev,
+  };
 
   const orgName =
     org?.name ||
@@ -173,7 +264,7 @@ export default function OrgDashboard() {
                   className="px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold inline-flex items-center gap-2 backdrop-blur-md border border-white/15 transition"
                 >
                   <Settings size={14} />
-                  Edit Profile & Photos
+                  Edit Profile &amp; Photos
                 </Link>
 
                 <button
@@ -241,7 +332,7 @@ export default function OrgDashboard() {
                   {stats.queueCount}
                 </p>
                 <p className="text-xs text-teal-600 font-semibold mt-1">
-                  Active tickets
+                  Active upcoming tickets
                 </p>
               </div>
               <div className="w-11 h-11 rounded-2xl bg-teal-50 text-teal-600 flex items-center justify-center shrink-0">
@@ -259,9 +350,7 @@ export default function OrgDashboard() {
                 <p className="text-3xl font-black text-slate-900 mt-1">
                   {stats.totalBookings}
                 </p>
-                <p className="text-xs text-slate-400 mt-1">
-                  Booked in database
-                </p>
+                <p className="text-xs text-slate-400 mt-1">Booked all-time</p>
               </div>
               <div className="w-11 h-11 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
                 <Calendar size={20} />
@@ -315,10 +404,10 @@ export default function OrgDashboard() {
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <div>
                   <h2 className="text-base font-black text-slate-900">
-                    Today's Appointment Schedule
+                    Today&apos;s Appointment Schedule
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Real-time bookings fetched from backend
+                    {todayLabel} · Real-time bookings
                   </p>
                 </div>
                 <Link
@@ -338,12 +427,12 @@ export default function OrgDashboard() {
                     className="h-9 w-auto animate-pulse"
                   />
                   <p className="text-xs text-slate-400">
-                    Loading live appointments...
+                    Loading today&apos;s appointments...
                   </p>
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {appointments.slice(0, 5).map((apt) => (
+                  {todaysSchedule.slice(0, 6).map((apt) => (
                     <div
                       key={apt.id}
                       className="p-4 rounded-2xl border border-slate-200 bg-slate-50/50 hover:border-teal-300 transition flex items-center justify-between gap-4"
@@ -376,9 +465,9 @@ export default function OrgDashboard() {
                     </div>
                   ))}
 
-                  {appointments.length === 0 && (
+                  {todaysSchedule.length === 0 && (
                     <div className="p-10 text-center text-slate-400 text-xs">
-                      No customer appointments found in your database yet.
+                      No appointments scheduled for today ({todayLabel}).
                     </div>
                   )}
                 </div>
@@ -405,10 +494,10 @@ export default function OrgDashboard() {
                     </div>
                     <div>
                       <p className="font-bold text-slate-900 group-hover:text-teal-700 transition">
-                        Services & Menu
+                        Services &amp; Menu
                       </p>
                       <p className="text-[11px] text-slate-400">
-                        Add & edit service prices
+                        Add &amp; edit service prices
                       </p>
                     </div>
                   </div>
@@ -428,10 +517,10 @@ export default function OrgDashboard() {
                     </div>
                     <div>
                       <p className="font-bold text-slate-900 group-hover:text-teal-700 transition">
-                        Team & Specialists
+                        Team &amp; Specialists
                       </p>
                       <p className="text-[11px] text-slate-400">
-                        Manage teammates & shifts
+                        Manage teammates &amp; shifts
                       </p>
                     </div>
                   </div>
@@ -451,10 +540,10 @@ export default function OrgDashboard() {
                     </div>
                     <div>
                       <p className="font-bold text-slate-900 group-hover:text-teal-700 transition">
-                        Profile & Photos
+                        Profile &amp; Photos
                       </p>
                       <p className="text-[11px] text-slate-400">
-                        Logo, cover & business info
+                        Logo, cover &amp; business info
                       </p>
                     </div>
                   </div>
